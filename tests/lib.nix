@@ -138,9 +138,10 @@ let
     generators.agents = "/bin/gen";
   };
 
-  # Use an input present during pure evaluation. A package output such as
-  # hello may only become available on the builder, after evaluation.
-  sourcePath = flakeletLib.storePath (builtins.unsafeDiscardStringContext "${adios}");
+  # Lazy flake inputs can have a temporary store name until realized.
+  # appendContext needs a concrete path even during pure evaluation.
+  fixture = builtins.toFile "flakelet-context-test" "fixture";
+  sourcePath = flakeletLib.storePath (builtins.unsafeDiscardStringContext fixture);
 in
 # Unknown keys, wrong value types and empty results are hard errors.
 assert

@@ -16,6 +16,8 @@ pub struct Config {
     /// Nix system of the target machine. Defaults to this binary's platform.
     pub system: String,
     pub eval_user: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub darwin: Option<DarwinHost>,
     pub cache_dir: PathBuf,
     pub state_dir: PathBuf,
     pub gcroot_dir: PathBuf,
@@ -46,6 +48,7 @@ impl Default for Config {
             version: SCHEMA_VERSION,
             system: format!("{}-{os}", std::env::consts::ARCH),
             eval_user: None,
+            darwin: None,
             cache_dir: "/var/cache/flakelet".into(),
             state_dir: "/var/lib/flakelet".into(),
             gcroot_dir: "/nix/var/nix/gcroots/flakelet".into(),
@@ -66,6 +69,20 @@ impl Default for Config {
             services: BTreeMap::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DarwinHost {
+    pub uid: u32,
+    pub gid: u32,
+    pub services: BTreeMap<String, Schedule>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Schedule {
+    pub fingerprint: String,
+    pub period_minutes: u64,
+    pub offset_minutes: u64,
 }
 
 /// Resource limits for nix-eval-jobs.

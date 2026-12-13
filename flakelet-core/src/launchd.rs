@@ -77,6 +77,59 @@ fn check_file(path: &Path) -> Result<()> {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn boot_session() -> Result<String> {
+    output(Command::new("/usr/sbin/sysctl").args(["-n", "kern.bootsessionuuid"]))?
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Error::Launchd("missing boot session UUID".into()))
+}
+
+/// Never derive the evaluator's identity from a writable cache. Check the
+/// live account before creating its home and reject ownership drift.
+#[cfg(target_os = "macos")]
+pub(crate) fn evaluator(config: &crate::Config) -> Result<(u32, u32)> {
+    use rustix::fs::{chown, Gid, Uid};
+
+    let invalid = || Error::Launchd("missing or unsafe Darwin evaluator identity or cache".into());
+    let user = config.eval_user.as_deref().ok_or_else(invalid)?;
+    let host = config.darwin.as_ref().ok_or_else(invalid)?;
+    if user.is_empty()
+        || user.starts_with('-')
+        || [host.uid, host.gid]
+            .iter()
+            .any(|id| *id == 0 || *id >= i32::MAX as u32)
+    {
+        return Err(invalid());
+    }
+    for (flag, expected) in [("-u", host.uid), ("-g", host.gid)] {
+        let value = output(Command::new("/usr/bin/id").args([flag, user]))?;
+        if value.as_deref().map(str::trim) != Some(expected.to_string().as_str()) {
+            return Err(invalid());
+        }
+    }
+    let dir = &config.cache_dir;
+    ensure_root_dir(dir.parent().ok_or_else(invalid)?)?;
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => chown(
+            dir,
+            Some(Uid::from_raw(host.uid)),
+            Some(Gid::from_raw(host.gid)),
+        )
+        .map_err(|e| Error::io("assign evaluator cache")(e.into()))?,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(Error::io("create evaluator cache")(e)),
+    }
+    let meta = fs::symlink_metadata(dir).map_err(Error::io("inspect evaluator cache"))?;
+    if !meta.is_dir()
+        || (meta.uid(), meta.gid()) != (host.uid, host.gid)
+        || meta.mode() & 0o077 != 0
+    {
+        return Err(invalid());
+    }
+    Ok((host.uid, host.gid))
+}
+
 // Use a separate process group so a script's children cannot outlive a timeout.
 // Redirect output to files instead of blocking on a full pipe before wait.
 fn bounded(cmd: &mut Command, limit: Duration) -> Result<ExitStatus> {

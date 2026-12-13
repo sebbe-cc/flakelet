@@ -2,7 +2,8 @@
 
 Run native services from Nix flakes and update them independently of the
 host system. Linux uses systemd. On Apple silicon Macs this fork supports
-[system LaunchDaemons](docs/reference/launchd.md) through the CLI.
+[system LaunchDaemons](docs/reference/launchd.md) through the CLI and
+[nix-darwin host module](docs/reference/launchd.md#configure-a-mac).
 
 **Status: beta.** Functional and running production services, but the
 interface may still change.

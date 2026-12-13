@@ -9,11 +9,12 @@ Fetch both remotes with `git fetch --multiple origin upstream` and inspect
 in on a review branch.
 
 Linux uses systemd. Apple silicon uses the system launchd domain and a
-root-controlled runtime directory. The Mac CLI supports manual service
-management and explicit boot recovery. The host supplies the configuration,
-identities and state directories. See [LaunchDaemons](docs/reference/launchd.md).
+root-controlled runtime directory. The nix-darwin module supplies the host
+job, service configuration and evaluator account. See
+[LaunchDaemons](docs/reference/launchd.md) for scheduling and recovery.
 Transfers and purge are Linux-only. For off-machine checks, use a rendered
-configuration with `--config` or a NixOS configuration with `--machine`.
+configuration with `--config`, `--machine NAME` for NixOS or
+`--machine darwin:NAME` for nix-darwin.
 
 Keep the Rust manager in `flakelet-core`, command parsing in `flakelet`,
 service rendering in `lib/` and host integration in `modules/`.
@@ -41,22 +42,25 @@ nix build --no-link -L .#checks.aarch64-linux.{package,lib}
 nix build --no-link -L .#checks.aarch64-darwin.cli
 out=$(nix build --no-link --print-out-paths .#checks.aarch64-darwin.launchd)
 /usr/bin/plutil -lint "$out"/prebuilt/units/*.plist "$out"/runtime/units/*.plist "$out"/escaped.plist
+host=$(nix build --no-link --print-out-paths .#checks.aarch64-darwin.host)
+/usr/bin/plutil -lint "$host/host.plist"
 
 # On an authorized test Mac with non-interactive sudo, run as a regular user.
 python3 tests/launchd-lifecycle.py
+python3 tests/darwin-host.py "$host"
 ```
 
 To submit both Linux sets together through Gradient Build Requests, use
 
 ```sh
-gradient build -p fleet --no-link 'checks.x86_64-linux.*,checks.aarch64-linux.package,checks.aarch64-linux.lib'
+gradient build --project fleet --no-link 'checks.x86_64-linux.*,checks.aarch64-linux.package,checks.aarch64-linux.lib'
 ```
 
 For Gradient integration see `/home/seb/repos/t3/infra/fleet-t3/skills/gradient-ci/SKILL.md`.
 
 ## Upgrades
 
-Review `flake.lock` changes to nixpkgs and Adios separately from Rust
+Review `flake.lock` changes to nixpkgs, the nix-darwin test input and Adios separately from Rust
 dependency updates in `Cargo.lock`. Run the checks above for each change.
 Deployment tooling changes, dependency updates, upstream syncs and release
 pins need Seb's review. Do not auto-merge them.

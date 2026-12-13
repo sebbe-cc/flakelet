@@ -19,6 +19,9 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::slice;
 
+#[cfg(any(test, target_os = "macos"))]
+mod host;
+
 #[derive(Debug, Clone, Default)]
 pub struct UpdateOpts {
     /// Stored as `changed.by` if this creates a generation.
@@ -477,7 +480,7 @@ impl Manager {
             if svc.prebuilt.is_some() || (!names.is_empty() && !names.contains(&name)) {
                 continue;
             }
-            let nix = self.nix(&svc);
+            let nix = self.nix(&svc)?;
             let locked = nix.locked_url(&svc.flake, refresh)?;
             let nixpkgs = resolve_overrides(&name, &svc, &nix, refresh)?;
             let hash = hash_settings(&svc);
@@ -506,7 +509,7 @@ impl Manager {
     /// services, e.g. in CI against a rendered config.json.
     pub fn check(&self, names: &[String], opts: &CheckOpts) -> Result<Vec<CheckResult>> {
         let expr = self.render_driver(names, opts.refresh)?;
-        let nix = nix::Nix::new(&self.config, None);
+        let nix = nix::Nix::for_evaluation(&self.config, None)?;
         // O_EXCL temp file with an unpredictable name, written through the
         // open handle: nothing in a shared /tmp can plant a symlink or swap
         // the contents before `nix store add` reads it.
@@ -1181,8 +1184,8 @@ impl Manager {
         }
     }
 
-    fn nix(&self, svc: &ServiceConfig) -> nix::Nix {
-        nix::Nix::new(&self.config, svc.credentials.as_ref())
+    fn nix(&self, svc: &ServiceConfig) -> Result<nix::Nix> {
+        nix::Nix::for_evaluation(&self.config, svc.credentials.as_ref())
     }
 
     fn try_update(
@@ -1192,8 +1195,6 @@ impl Manager {
         st: &mut State,
         opts: &UpdateOpts,
     ) -> Result<UpdateOutcome> {
-        let nix = self.nix(svc);
-
         // Settings referencing store paths must exist; they are gc-rooted per generation.
         let soft_refs: Vec<String> = settings::store_paths(&svc.settings).into_iter().collect();
         for path in &soft_refs {
@@ -1223,6 +1224,7 @@ impl Manager {
                 ..Artifact::default()
             }
         } else {
+            let nix = self.nix(svc)?;
             let flake_ref =
                 effective_flake_ref(opts.flake.as_deref(), st.pin.as_deref(), &svc.flake)
                     .to_string();
@@ -1559,7 +1561,7 @@ fn hash_settings(svc: &ServiceConfig) -> String {
 mod tests {
     use super::*;
 
-    fn manager(dir: &Path) -> Manager {
+    pub(super) fn manager(dir: &Path) -> Manager {
         let mut manager = Manager::new(Config {
             state_dir: dir.join("state"),
             gcroot_dir: dir.join("gcroots"),

@@ -7,7 +7,15 @@ use std::path::Path;
 /// A held flock; released on drop.
 #[derive(Debug)]
 pub struct Lock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // A concurrent fork may still hold this file description until exec.
+        // Release our lock explicitly before the next operation tries it.
+        let _ = flock(&self.file, FlockOperation::Unlock);
+    }
 }
 
 /// Acquire a lock. `exclusive`: LOCK_EX vs LOCK_SH. `wait`: block or fail immediately.
@@ -61,7 +69,7 @@ pub fn acquire(path: &Path, exclusive: bool, wait: bool, info: &str) -> Result<L
         let _ = file.set_len(0);
         let _ = writeln!(file, "pid {} {}", std::process::id(), info);
     }
-    Ok(Lock { _file: file })
+    Ok(Lock { file })
 }
 
 #[cfg(test)]

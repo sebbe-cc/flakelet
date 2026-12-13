@@ -20,13 +20,16 @@ pub struct Nix {
 
 impl Nix {
     pub fn new(cfg: &Config, credentials: Option<&Credentials>) -> Self {
-        // Only drop privileges when we actually are root. The eval user's
-        // uid/gid is taken from the cache dir it owns; no NSS lookup needed.
+        // Linux uses the cache directory supplied by systemd. The Darwin
+        // evaluator is checked by for_evaluation before any fetch or eval.
+        #[cfg(not(target_os = "macos"))]
         let eval_user = (rustix::process::geteuid().is_root() && cfg.eval_user.is_some())
             .then(|| rustix::fs::stat(&cfg.cache_dir).ok())
             .flatten()
             .map(|st| (st.st_uid, st.st_gid))
             .filter(|&(uid, _)| uid != 0);
+        #[cfg(target_os = "macos")]
+        let eval_user = None;
         Self {
             eval_user,
             cache_dir: cfg.cache_dir.clone(),
@@ -38,8 +41,26 @@ impl Nix {
         }
     }
 
+    pub(crate) fn for_evaluation(cfg: &Config, credentials: Option<&Credentials>) -> Result<Self> {
+        let nix = Self::new(cfg, credentials);
+        #[cfg(target_os = "macos")]
+        if rustix::process::geteuid().is_root() {
+            return Ok(Self {
+                eval_user: Some(crate::launchd::evaluator(cfg)?),
+                ..nix
+            });
+        }
+        Ok(nix)
+    }
+
     /// Run as the unprivileged eval user (evaluation and fetching).
     fn run(&self, program: &str, args: &[String]) -> Result<String> {
+        if cfg!(target_os = "macos")
+            && rustix::process::geteuid().is_root()
+            && self.eval_user.is_none()
+        {
+            return Err(Error::Launchd("refusing to evaluate as root".into()));
+        }
         self.run_as(self.eval_user, program, args)
     }
 
@@ -57,11 +78,25 @@ impl Nix {
         // When dropping privileges, HOME must be readable by the eval user
         // (~/.nix-defexpr etc.); the cache dir is owned by it. Otherwise keep
         // the caller's environment (check/driver run as a normal user).
-        if self.eval_user.is_some() {
+        let privileged_store_write =
+            cfg!(target_os = "macos") && user.is_none() && self.eval_user.is_some();
+        if self.eval_user.is_some() && !privileged_store_write {
             cmd.env("HOME", &self.cache_dir)
                 .env("XDG_CACHE_HOME", &self.cache_dir);
         }
-        self.apply_credentials(&mut cmd)?;
+        #[cfg(target_os = "macos")]
+        if user.is_some() {
+            // A manual invocation can start in a directory the evaluator
+            // cannot traverse. Use the same working directory as launchd.
+            cmd.current_dir("/")
+                .env("TMPDIR", &self.cache_dir)
+                .env_remove("XDG_CONFIG_HOME")
+                .env_remove("NIX_USER_CONF_FILES");
+        }
+        // Privileged store writes must not read the evaluator's config or secrets.
+        if !privileged_store_write {
+            self.apply_credentials(&mut cmd)?;
+        }
         let out = cmd.output().map_err(|source| Error::Spawn {
             program: program.into(),
             source,

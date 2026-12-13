@@ -3,6 +3,11 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    # Only the module check instantiates nix-darwin. Hosts bring their own.
+    nix-darwin = {
+      url = "github:nix-darwin/nix-darwin/4b5cbe678066bd8b626d777441512c94a2c14c1e";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     adios = {
       url = "github:adisbladis/adios";
       flake = false;
@@ -13,6 +18,7 @@
     {
       self,
       nixpkgs,
+      nix-darwin,
       adios,
     }:
     let
@@ -22,6 +28,21 @@
         "aarch64-darwin"
       ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
+      hostModule =
+        platform:
+        { pkgs, lib, ... }:
+        {
+          imports = [
+            ./modules/common.nix
+            platform
+          ];
+          services.flakelets = {
+            package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.flakelet;
+            nixpkgs = lib.mkDefault nixpkgs.outPath;
+            adios = lib.mkDefault adios.outPath;
+            flakeletLib = lib.mkDefault "${self}/lib";
+          };
+        };
     in
     {
       packages = forAllSystems (system: rec {
@@ -39,22 +60,13 @@
         };
 
       nixosModules = {
-        flakelet =
-          { pkgs, lib, ... }:
-          {
-            imports = [
-              ./modules/common.nix
-              ./modules/nixos.nix
-            ];
-            services.flakelets = {
-              package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.flakelet;
-              # The flake input source is already a store path; pkgs.path may not be.
-              nixpkgs = lib.mkDefault nixpkgs.outPath;
-              adios = lib.mkDefault adios.outPath;
-              flakeletLib = lib.mkDefault "${self}/lib";
-            };
-          };
+        flakelet = hostModule ./modules/nixos.nix;
         default = self.nixosModules.flakelet;
+      };
+
+      darwinModules = {
+        flakelet = hostModule ./modules/darwin.nix;
+        default = self.darwinModules.flakelet;
       };
 
       templates.default = {
@@ -105,6 +117,7 @@
           );
         }
         // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+          host = import ./tests/darwin-host.nix { inherit self pkgs nix-darwin; };
           launchd = pkgs.callPackage ./tests/launchd.nix { adios = adios.outPath; };
           cli = pkgs.runCommand "flakelet-darwin-cli" { nativeBuildInputs = [ package ]; } ''
             flakelet --help > help
