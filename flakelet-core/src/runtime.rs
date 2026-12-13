@@ -18,6 +18,15 @@ pub struct UnitState {
 }
 
 pub(crate) trait Runtime: Send + Sync {
+    fn prepare(&self, _config: &crate::Config) -> Result<()> {
+        Ok(())
+    }
+
+    /// Interrupted switches can be replayed and the restored service checked.
+    fn recover_switches(&self) -> bool {
+        false
+    }
+
     /// Validate the artifact and reject conflicts with host-managed jobs.
     fn read_units(&self, name: &str, artifact: &Path) -> Result<Units>;
 
@@ -54,10 +63,13 @@ pub(crate) trait Transfer {
     fn run_hook(&self, name: &str, unit: &str) -> Result<()>;
 }
 
-pub(crate) fn native() -> Option<Box<dyn Runtime>> {
+pub(crate) fn native(_config: &crate::Config) -> Option<Box<dyn Runtime>> {
     #[cfg(target_os = "linux")]
     return Some(Box::new(crate::systemd::Systemd));
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    return Some(Box::new(crate::launchd::Launchd::new(&_config.runtime_dir)));
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     None
 }

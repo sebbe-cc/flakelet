@@ -3,6 +3,8 @@ pub mod driver;
 pub mod error;
 pub mod exports;
 pub mod generations;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod launchd;
 pub mod lock;
 pub mod manager;
 pub mod nix;

@@ -6,6 +6,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     #[error("{0} is unavailable for this runtime")]
     UnsupportedOperation(&'static str),
+    #[error("launchd: {0}")]
+    Launchd(String),
     #[error("{context}: {source}")]
     Io {
         context: String,

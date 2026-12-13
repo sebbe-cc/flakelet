@@ -4,7 +4,8 @@ use crate::error::{Error, Result};
 use crate::generations::{Generations, Manifest};
 use crate::runtime::{self, Runtime, UnitState, Units};
 use crate::state::{
-    unix_time, write_json_atomic, By, Change, Disabled, DisabledBy, Hold, Origin, State,
+    unix_time, write_json_atomic, By, Change, Disabled, DisabledBy, Hold, Origin, PendingSwitch,
+    State,
 };
 use crate::svcstate::StateInfo;
 use crate::transfer::{self, ExportMeta};
@@ -145,10 +146,11 @@ pub struct Manager {
 
 impl Manager {
     pub fn new(config: Config) -> Self {
+        let runtime = runtime::native(&config);
         Self {
             config,
             local: true,
-            runtime: runtime::native(),
+            runtime,
         }
     }
 
@@ -162,9 +164,12 @@ impl Manager {
     }
 
     fn runtime(&self) -> Result<&dyn Runtime> {
-        self.runtime
+        let runtime = self
+            .runtime
             .as_deref()
-            .ok_or(Error::UnsupportedOperation("local service management"))
+            .ok_or(Error::UnsupportedOperation("local service management"))?;
+        runtime.prepare(&self.config)?;
+        Ok(runtime)
     }
 
     fn require_update_support(&self, opts: &UpdateOpts) -> Result<()> {
@@ -228,14 +233,20 @@ impl Manager {
         if st.disabled.is_none() {
             return Ok(st.generation);
         }
-        st.disabled = None;
         let Some(m) = self.current(name, &st)? else {
+            st.disabled = None;
             st.save(&self.state_path(name))?;
             return Ok(None);
         };
-        exports::publish(&self.config.runtime_dir, name, &m.exports)?;
-        runtime.start(&m.units, true)?;
-        runtime.check_health(name, &m)?;
+        if runtime.recover_switches() {
+            let generation = st.generation.expect("current manifest has a generation");
+            self.switch_retained(name, &mut st, generation, &m)?;
+        } else {
+            exports::publish(&self.config.runtime_dir, name, &m.exports)?;
+            runtime.start(&m.units, true)?;
+            runtime.check_health(name, &m)?;
+        }
+        st.disabled = None;
         st.save(&self.state_path(name))?;
         Ok(st.generation)
     }
@@ -257,8 +268,18 @@ impl Manager {
     }
 
     fn locks(&self, name: &str, wait: bool, info: &str) -> Result<(lock::Lock, lock::Lock)> {
-        let global = lock::acquire(&self.global_lock(), false, wait, info)?;
+        validate_name(name)?;
+        // launchd has a single system domain. Serialize ownership checks and
+        // bootstraps across services, including interrupted switch recovery.
+        let recover = self.runtime()?.recover_switches();
+        let global = lock::acquire(&self.global_lock(), recover, wait, info)?;
         let service = lock::acquire(&self.service_lock(name), true, wait, info)?;
+        if recover {
+            let mut st = State::load(&self.state_path(name))?;
+            if st.pending.is_some() {
+                self.restore_job(name, &mut st, "interrupted switch")?;
+            }
+        }
         Ok((global, service))
     }
 
@@ -287,6 +308,7 @@ impl Manager {
     }
 
     fn service(&self, name: &str) -> Result<(ServiceConfig, Origin)> {
+        validate_name(name)?;
         let (svc, origin) = if let Some(svc) = self.config.services.get(name) {
             (svc.clone(), Origin::Declarative)
         } else {
@@ -388,13 +410,21 @@ impl Manager {
                 Ok(cur) => {
                     status.export_blockers = self.export_blockers(&st, cur.as_ref());
                     if let Some(m) = cur {
-                        status.unit_states = runtime.states(&m.units).unwrap_or_default();
-                        status.failed_units = status
-                            .unit_states
-                            .iter()
-                            .filter(|s| s.active == "failed")
-                            .map(|s| s.unit.clone())
-                            .collect();
+                        match runtime.states(&m.units) {
+                            Ok(states) => status.unit_states = states,
+                            Err(e) if runtime.recover_switches() => {
+                                status.last_error = Some(e.to_string());
+                                status.failed_units.extend(m.units.keys().cloned());
+                            }
+                            Err(_) => {}
+                        }
+                        status.failed_units.extend(
+                            status
+                                .unit_states
+                                .iter()
+                                .filter(|s| s.active == "failed")
+                                .map(|s| s.unit.clone()),
+                        );
                         status.missing_providers =
                             exports::unannounced_claims(&m.exports, &self.config.providers_dir);
                         status.units = m.units;
@@ -403,6 +433,12 @@ impl Manager {
                     }
                 }
                 Err(e) => status.last_error = Some(e.to_string()),
+            }
+            if st.pending.is_some() && !updating {
+                status.degraded = true;
+                status
+                    .last_error
+                    .get_or_insert_with(|| "interrupted switch, recovery required".into());
             }
             result.push(status);
         }
@@ -554,6 +590,14 @@ impl Manager {
         if self.config.services.contains_key(name) {
             return Err(Error::DeclaredService(name.into()));
         }
+        // An invalid replacement must leave the existing registration usable.
+        if self.runtime()?.recover_switches() {
+            if let Some(path) = &svc.prebuilt {
+                let root = fs::canonicalize(path)
+                    .map_err(Error::io(format!("resolve artifact of {name}")))?;
+                self.runtime()?.read_units(name, &root)?;
+            }
+        }
         let fresh = !self.service_dir(name).exists();
         {
             let _locks = self.locks(name, !opts.no_wait, "deploy")?;
@@ -572,6 +616,9 @@ impl Manager {
     /// Returns the state folders that still hold data.
     pub fn remove(&self, name: &str, purge: bool) -> Result<Vec<PathBuf>> {
         let runtime = self.runtime()?;
+        if purge {
+            runtime.transfer()?;
+        }
         validate_name(name)?;
         if !self.service_dir(name).exists() {
             return Err(Error::NeverDeployed(name.into()));
@@ -630,6 +677,11 @@ impl Manager {
         let mut failed = Vec::new();
         for name in self.state_dirs()? {
             let relink = |name: &str| -> Result<bool> {
+                let _locks = if runtime.recover_switches() {
+                    Some(self.locks(name, true, "boot")?)
+                } else {
+                    None
+                };
                 let st = State::load(&self.state_path(name))?;
                 if st.disabled.is_some() {
                     return Ok(false);
@@ -639,6 +691,9 @@ impl Manager {
                 };
                 exports::publish(&self.config.runtime_dir, name, &m.exports)?;
                 runtime.start(&m.units, false)?;
+                if runtime.recover_switches() {
+                    runtime.check_health(name, &m)?;
+                }
                 Ok(true)
             };
             match relink(&name) {
@@ -694,6 +749,9 @@ impl Manager {
                     continue;
                 }
             };
+            if st.pending.is_some() {
+                continue;
+            }
             let gens =
                 Generations::new(&self.config.gcroot_dir, &name).prune(keep, st.generation)?;
             if !gens.is_empty() {
@@ -701,6 +759,100 @@ impl Manager {
             }
         }
         Ok(pruned)
+    }
+
+    /// Keep the last accepted generation authoritative until readiness has
+    /// passed. The service lock serializes both this write and its recovery.
+    fn switch_retained(
+        &self,
+        name: &str,
+        st: &mut State,
+        target: u32,
+        manifest: &Manifest,
+    ) -> Result<()> {
+        let runtime = self.runtime()?;
+        let units = runtime.read_units(name, &manifest.artifact)?;
+        if units != manifest.units {
+            return Err(Error::UnsupportedOperation(
+                "inconsistent retained manifest",
+            ));
+        }
+        self.check_conflicts(
+            name,
+            &Artifact {
+                units,
+                exports: manifest.exports.clone(),
+                ..Default::default()
+            },
+        )?;
+        let old = if st.disabled.is_some() {
+            Units::new()
+        } else {
+            self.current(name, st)?.map(|m| m.units).unwrap_or_default()
+        };
+        st.pending = Some(PendingSwitch {
+            target,
+            fresh: false,
+        });
+        st.save(&self.state_path(name))?;
+        let attempt = exports::publish(&self.config.runtime_dir, name, &manifest.exports)
+            .and_then(|()| runtime.switch(&old, &manifest.units))
+            .and_then(|()| runtime.check_health(name, manifest));
+        if let Err(error) = attempt {
+            self.restore_job(name, st, &error.to_string())?;
+            return Err(error);
+        }
+        st.pending = None;
+        st.last_error = None;
+        Ok(())
+    }
+
+    /// May be retried after a crash, including a crash during rollback. The
+    /// candidate stays rooted until the old job is healthy and state is saved.
+    fn restore_job(&self, name: &str, st: &mut State, reason: &str) -> Result<()> {
+        let Some(pending) = st.pending else {
+            return Ok(());
+        };
+        let runtime = self.runtime()?;
+        let gens = Generations::new(&self.config.gcroot_dir, name);
+        let candidate = gens.manifest(pending.target)?;
+        let previous = if st.disabled.is_none() {
+            self.current(name, st)?
+        } else {
+            None
+        };
+        if pending.fresh {
+            st.hold = Some(Hold {
+                reason: reason.into(),
+                artifact: candidate.artifact,
+            });
+        }
+        let restore = || -> Result<()> {
+            if let Some(m) = previous {
+                exports::publish(&self.config.runtime_dir, name, &m.exports)?;
+                runtime.switch(&candidate.units, &m.units)?;
+                runtime.check_health(name, &m)
+            } else {
+                exports::unpublish(&self.config.runtime_dir, name)?;
+                runtime.switch(&candidate.units, &Units::new())
+            }
+        };
+        if let Err(cause) = restore() {
+            let error = Error::RollbackFailed {
+                service: name.into(),
+                source: Box::new(cause),
+            };
+            st.last_error = Some(format!("{reason}: {error}"));
+            st.save(&self.state_path(name))?;
+            return Err(error);
+        }
+        st.pending = None;
+        st.last_error = Some(reason.into());
+        st.save(&self.state_path(name))?;
+        if pending.fresh {
+            gens.remove(pending.target)?;
+        }
+        Ok(())
     }
 
     pub fn rollback(&self, name: &str) -> Result<u32> {
@@ -716,10 +868,14 @@ impl Manager {
             .rfind(|&&g| Some(g) < st.generation)
             .ok_or_else(|| Error::NoOlderGeneration(name.into()))?;
         let manifest = gens.manifest(target)?;
-        exports::publish(&self.config.runtime_dir, name, &manifest.exports)?;
-        if let Err(e) = runtime.switch(&current.units, &manifest.units) {
-            exports::publish(&self.config.runtime_dir, name, &current.exports)?;
-            return Err(e);
+        if runtime.recover_switches() {
+            self.switch_retained(name, &mut st, target, &manifest)?;
+        } else {
+            exports::publish(&self.config.runtime_dir, name, &manifest.exports)?;
+            if let Err(e) = runtime.switch(&current.units, &manifest.units) {
+                exports::publish(&self.config.runtime_dir, name, &current.exports)?;
+                return Err(e);
+            }
         }
         st.changed = Some(Change::now(
             target,
@@ -1010,7 +1166,9 @@ impl Manager {
             }
             Err(err) => {
                 let msg = err.to_string();
-                st.last_error = Some(msg.clone());
+                if st.pending.is_none() {
+                    st.last_error = Some(msg.clone());
+                }
                 // Nothing to fall back to on a first deploy.
                 if opts.offline_fallback && err.is_network_error() && st.generation.is_some() {
                     st.degraded = true;
@@ -1081,6 +1239,10 @@ impl Manager {
             self.evaluate(name, svc, &nix, &locked, nixpkgs.as_ref(), &settings_hash)?
         };
 
+        if self.runtime()?.recover_switches() {
+            artifact.out = fs::canonicalize(&artifact.out)
+                .map_err(Error::io(format!("resolve artifact of {name}")))?;
+        }
         if !opts.force {
             if let Some(hold) = st.held_for(&artifact.out) {
                 return Ok(UpdateOutcome::Held {
@@ -1205,13 +1367,23 @@ impl Manager {
         let previous_units = previous.map(|m| m.units.clone()).unwrap_or_default();
         // Publish first so level-triggered providers without a provision
         // hook can act before the readiness probe needs them.
-        exports::publish(&self.config.runtime_dir, name, &artifact.exports)?;
-        let result = runtime
-            .switch(&previous_units, &units)
+        if runtime.recover_switches() {
+            st.pending = Some(PendingSwitch {
+                target: generation,
+                fresh: true,
+            });
+            st.save(&self.state_path(name))?;
+        }
+        let result = exports::publish(&self.config.runtime_dir, name, &artifact.exports)
+            .and_then(|()| runtime.switch(&previous_units, &units))
             .and_then(|()| runtime.check_health(name, &manifest));
 
         if let Err(err) = result {
             let reason = err.to_string();
+            if st.pending.is_some() {
+                self.restore_job(name, st, &reason)?;
+                return Ok(UpdateOutcome::RolledBack { reason });
+            }
             // A generation that never ran is not a rollback target.
             gens.remove(generation)?;
             match previous {
@@ -1232,12 +1404,17 @@ impl Manager {
             return Ok(UpdateOutcome::RolledBack { reason });
         }
 
+        st.pending = None;
         st.changed = Some(Change::now(generation, by.clone()));
         st.generation = Some(generation);
         st.hold = None;
         st.disabled = None;
         st.degraded = false;
         st.last_error = None;
+        // Persist the commit before pruning anything needed for recovery.
+        if runtime.recover_switches() {
+            st.save(&self.state_path(name))?;
+        }
         gens.prune(svc.keep_generations, Some(generation))?;
         Ok(UpdateOutcome::Updated { generation })
     }
@@ -1512,9 +1689,14 @@ mod tests {
         calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         fail_switch: bool,
         fail_rollback: bool,
+        recover: bool,
     }
 
     impl Runtime for TestRuntime {
+        fn recover_switches(&self) -> bool {
+            self.recover
+        }
+
         fn read_units(&self, name: &str, artifact: &Path) -> Result<Units> {
             Ok(Units::from([(name.into(), artifact.to_owned())]))
         }
@@ -1686,6 +1868,47 @@ mod tests {
                 "switch bad -> good"
             ]
         );
+    }
+
+    #[test]
+    fn failed_restore_retains_both_roots_until_a_successful_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mgr = manager(tmp.path());
+        mgr.runtime = Some(Box::new(TestRuntime {
+            recover: true,
+            fail_rollback: true,
+            ..Default::default()
+        }));
+        update(&mut mgr, "good").unwrap();
+        let err = update(&mut mgr, "bad").unwrap_err();
+        assert!(matches!(err, Error::RollbackFailed { .. }));
+        let state = State::load(&mgr.state_path("web")).unwrap();
+        assert_eq!(state.generation, Some(1));
+        assert_eq!(state.pending.unwrap().target, 2);
+        let message = state.last_error.unwrap();
+        assert!(message.contains("health probe") && message.contains("rollback"));
+        mgr.gc(Some(0)).unwrap();
+        let gens = Generations::new(&mgr.config.gcroot_dir, "web");
+        assert_eq!(gens.list().unwrap(), [1, 2]);
+
+        let retry = TestRuntime {
+            recover: true,
+            ..Default::default()
+        };
+        mgr.runtime = Some(Box::new(retry.clone()));
+        assert!(matches!(
+            update(&mut mgr, "bad").unwrap(),
+            UpdateOutcome::Held { .. }
+        ));
+        assert_eq!(
+            *retry.calls.lock().unwrap(),
+            ["switch bad -> good", "health good"]
+        );
+        assert_eq!(gens.list().unwrap(), [1]);
+        assert!(State::load(&mgr.state_path("web"))
+            .unwrap()
+            .pending
+            .is_none());
     }
 
     #[test]

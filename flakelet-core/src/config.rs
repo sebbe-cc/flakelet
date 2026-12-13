@@ -19,7 +19,7 @@ pub struct Config {
     pub cache_dir: PathBuf,
     pub state_dir: PathBuf,
     pub gcroot_dir: PathBuf,
-    /// Volatile runtime data (published exports), cleared on reboot.
+    /// Published exports and platform-specific runtime data.
     pub runtime_dir: PathBuf,
     /// Provider capability announcements (`<contract>.json` files).
     pub providers_dir: PathBuf,
@@ -50,7 +50,9 @@ impl Default for Config {
             state_dir: "/var/lib/flakelet".into(),
             gcroot_dir: "/nix/var/nix/gcroots/flakelet".into(),
             runtime_dir: if cfg!(target_os = "macos") {
-                "/var/run/flakelet".into()
+                // /var/run is group-writable on macOS. Keep launchd's
+                // private registration files below a root-controlled parent.
+                "/var/lib/flakelet-runtime".into()
             } else {
                 "/run/flakelet".into()
             },
@@ -120,6 +122,22 @@ impl Default for ServiceConfig {
 }
 
 impl Config {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn prepare_launchd(&self) -> Result<()> {
+        if !rustix::process::geteuid().is_root() {
+            return Err(Error::io("system LaunchDaemon management requires root")(
+                std::io::Error::from(ErrorKind::PermissionDenied),
+            ));
+        }
+        if self.system != "aarch64-darwin" {
+            return Err(Error::UnsupportedOperation("non-Darwin host configuration"));
+        }
+        for dir in [&self.state_dir, &self.gcroot_dir, &self.runtime_dir] {
+            crate::launchd::ensure_root_dir(dir)?;
+        }
+        Ok(())
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         // A missing config file just means: no declarative services.
         let cfg: Self = match fs::read_to_string(path) {
@@ -157,7 +175,7 @@ mod tests {
     fn darwin_defaults() {
         let cfg: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(cfg.system, format!("{}-darwin", std::env::consts::ARCH));
-        assert_eq!(cfg.runtime_dir, Path::new("/var/run/flakelet"));
+        assert_eq!(cfg.runtime_dir, Path::new("/var/lib/flakelet-runtime"));
     }
 
     #[test]

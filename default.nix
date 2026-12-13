@@ -55,7 +55,7 @@ rustPlatform.buildRustPackage {
   '';
 
   meta = {
-    description = "Runtime-managed systemd services from Nix flakes";
+    description = "Runtime-managed systemd and launchd services from Nix flakes";
     license = lib.licenses.mit;
     mainProgram = "flakelet";
     platforms = lib.platforms.linux ++ [ "aarch64-darwin" ];

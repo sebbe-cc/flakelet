@@ -10,18 +10,17 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const DARWIN_SUPPORT: &str =
-    "macOS supports only check, build and driver. Local service management is unavailable.";
+const DARWIN_LIMIT: &str = "State transfer and purge are unavailable on macOS.";
 
 fn print_help(text: &str) {
     if cfg!(target_os = "macos") {
-        println!("{DARWIN_SUPPORT}\n");
+        println!("macOS manages system LaunchDaemons. {DARWIN_LIMIT}\n");
     }
     print!("{text}");
 }
 
 const USAGE: &str = "\
-flakelet - deploy systemd services from Nix flakes, evaluated at runtime
+flakelet - deploy native services from Nix flakes, evaluated at runtime
 
 Usage: flakelet [--config <file>] <command> [options]
 
@@ -557,10 +556,11 @@ fn parse_args() -> std::result::Result<Option<Cli>, lexopt::Error> {
         "gc" => Cmd::Gc { keep },
         other => return Err(format!("unknown command '{other}'").into()),
     };
-    // Both check and build parse as Cmd::Check. Reject all host operations
-    // before loading the config, taking locks or registering a service.
-    if cfg!(target_os = "macos") && !matches!(command, Cmd::Check { .. } | Cmd::Driver { .. }) {
-        return Err(DARWIN_SUPPORT.into());
+    // Refuse Linux state operations before reading an archive or taking locks.
+    if cfg!(target_os = "macos")
+        && (purge || matches!(command, Cmd::Import { .. } | Cmd::Export { .. }))
+    {
+        return Err(DARWIN_LIMIT.into());
     }
     let config_explicit = config.is_some();
     let config = match (machine, config) {
@@ -594,9 +594,8 @@ fn run(cli: &Cli) -> Result<bool> {
             let config = flakelet_core::Config::load(path)?;
             // `check --config <rendered>` is the CI entry point. That config
             // describes another machine whose state dir is not ours.
-            if cfg!(target_os = "macos")
-                || (cli.config_explicit
-                    && matches!(cli.command, Cmd::Check { .. } | Cmd::Driver { .. }))
+            if (cli.config_explicit || cfg!(target_os = "macos"))
+                && matches!(cli.command, Cmd::Check { .. } | Cmd::Driver { .. })
             {
                 Manager::off_machine(config)
             } else {

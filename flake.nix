@@ -1,5 +1,5 @@
 {
-  description = "Runtime-managed native systemd services from Nix flakes";
+  description = "Runtime-managed systemd and launchd services from Nix flakes";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
@@ -108,7 +108,7 @@
           launchd = pkgs.callPackage ./tests/launchd.nix { adios = adios.outPath; };
           cli = pkgs.runCommand "flakelet-darwin-cli" { nativeBuildInputs = [ package ]; } ''
             flakelet --help > help
-            grep -F 'macOS supports only check, build and driver' help
+            grep -F 'macOS manages system LaunchDaemons' help
 
             expect_error() {
               expected="$1"
@@ -126,12 +126,11 @@
             expect_error 'no services with a flake reference' --config config.json check
             expect_error "service 'demo' is not configured" --config config.json build demo
 
-            # Host commands fail before even trying to read the config.
-            for command in update boot reconcile gc; do
-              expect_error 'macOS supports only' --config missing.json "$command"
-            done
-            expect_error 'macOS supports only' --config missing.json activate demo /nix/store/demo
-            expect_error 'macOS supports only' --config missing.json import -
+            # Host commands require authority. Linux transfers are unsupported.
+            expect_error 'requires root' --config config.json activate demo /nix/store/demo
+            expect_error 'unavailable on macOS' --config missing.json import -
+            expect_error 'unavailable on macOS' --config missing.json export demo --dry-run
+            expect_error 'unavailable on macOS' --config missing.json remove demo --purge
             touch "$out"
           '';
         }

@@ -25,6 +25,10 @@ pub struct State {
     pub origin: Origin,
     /// Currently active generation number.
     pub generation: Option<u32>,
+    /// A target being tried, while generation still identifies the last
+    /// committed job. Cleared in the same atomic write that commits a switch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending: Option<PendingSwitch>,
     /// Pinned flake URL set by `flakelet lock`.
     pub pin: Option<String>,
     /// Testing ref from `update --flake`. Cleared by the next regular update.
@@ -47,6 +51,7 @@ impl Default for State {
             version: SCHEMA_VERSION,
             origin: Origin::default(),
             generation: None,
+            pending: None,
             pin: None,
             override_flake: None,
             hold: None,
@@ -56,6 +61,14 @@ impl Default for State {
             changed: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct PendingSwitch {
+    pub target: u32,
+    /// Only a new candidate may be discarded. A rollback target already
+    /// belongs to the retained history.
+    pub fresh: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
