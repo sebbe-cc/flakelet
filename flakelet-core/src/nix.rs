@@ -143,7 +143,7 @@ impl Nix {
         Ok(())
     }
 
-    /// Locked flake URL including narHash, suitable for a pure builtins.getFlake.
+    /// Locked flake URL suitable for a pure builtins.getFlake.
     /// `refresh` bypasses the tarball/eval caches to see new upstream revisions.
     pub fn locked_url(&self, flake: &str, refresh: bool) -> Result<LockedFlake> {
         let mut a = args(&["flake", "metadata", "--json"]);
@@ -277,6 +277,17 @@ impl Nix {
 }
 
 fn with_nar_hash(url: &str, nar_hash: &str) -> String {
+    // Nix locks Git inputs by revision. It forwards unknown query parameters
+    // to the Git remote, where an appended narHash changes the repository URL.
+    if url.starts_with("git+")
+        && url.split_once('?').is_some_and(|(_, query)| {
+            query
+                .split('&')
+                .any(|pair| pair.strip_prefix("rev=").is_some_and(|rev| !rev.is_empty()))
+        })
+    {
+        return url.into();
+    }
     if url.contains("narHash=") {
         return url.into();
     }
@@ -397,6 +408,20 @@ mod tests {
                 "{bad} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn git_revision_locks_keep_the_remote_url_intact() {
+        for transport in ["ssh://git@", "https://"] {
+            let url = format!(
+                "git+{transport}example.org/org/service.git?ref=main&rev=0123456789abcdef0123456789abcdef01234567&dir=app"
+            );
+            assert_eq!(with_nar_hash(&url, "sha256-x+y="), url);
+        }
+        assert_eq!(
+            with_nar_hash("git+file:///tmp/service?ref=main", "sha256-x"),
+            "git+file:///tmp/service?ref=main&narHash=sha256-x"
+        );
     }
 
     #[test]
