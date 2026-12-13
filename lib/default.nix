@@ -321,8 +321,24 @@ rec {
       # impl may never touch options, the settings must still be checked.
       builtins.deepSeq svc.args.options (render (svc { }));
 
-  # Validate the attrset impl returns and render it into unit files.
+  # The target, including in an off-machine build, selects the service contract.
   render =
+    if pkgs.stdenv.hostPlatform.isDarwin then
+      import ./launchd.nix {
+        inherit
+          pkgs
+          name
+          t
+          check
+          jsonValue
+          script
+          fail
+          ;
+      }
+    else
+      renderSystemd;
+
+  renderSystemd =
     args:
     let
       a = check argsType args;
