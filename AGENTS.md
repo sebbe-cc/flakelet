@@ -38,6 +38,8 @@ nix build --no-link -L .#checks.aarch64-linux.{package,lib}
 
 # Tempus. The CLI check also builds the package and runs the Rust tests.
 nix build --no-link -L .#checks.aarch64-darwin.cli
+out=$(nix build --no-link --print-out-paths .#checks.aarch64-darwin.launchd)
+/usr/bin/plutil -lint "$out"/prebuilt/units/*.plist "$out"/runtime/units/*.plist "$out"/escaped.plist
 ```
 
 To submit both Linux sets together through Gradient Build Requests, use

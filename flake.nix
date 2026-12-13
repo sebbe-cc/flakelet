@@ -61,6 +61,10 @@
         path = ./templates/service;
         description = "A flakelet service flake";
       };
+      templates.launchd = {
+        path = ./templates/launchd;
+        description = "A system LaunchDaemon with a loopback HTTP health check";
+      };
 
       devShells = forAllSystems (system: {
         default =
@@ -101,6 +105,7 @@
           );
         }
         // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+          launchd = pkgs.callPackage ./tests/launchd.nix { adios = adios.outPath; };
           cli = pkgs.runCommand "flakelet-darwin-cli" { nativeBuildInputs = [ package ]; } ''
             flakelet --help > help
             grep -F 'macOS supports only check, build and driver' help
