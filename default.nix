@@ -1,5 +1,6 @@
 {
   lib,
+  stdenv,
   rustPlatform,
   makeWrapper,
   nix,
@@ -28,18 +29,22 @@ rustPlatform.buildRustPackage {
 
   nativeBuildInputs = [ makeWrapper ];
 
-  # systemctl and chown come from the host. git/ssh are suffixed so a
-  # host git still wins.
+  # Linux transfers need GNU tar, zstd and getent. systemctl and chown
+  # come from the host. A host git/ssh still wins.
   postInstall = ''
     wrapProgram $out/bin/flakelet \
       --prefix PATH : ${
-        lib.makeBinPath [
-          nix
-          nix-eval-jobs
-          gnutar
-          zstd
-          getent
-        ]
+        lib.makeBinPath (
+          [
+            nix
+            nix-eval-jobs
+          ]
+          ++ lib.optionals stdenv.hostPlatform.isLinux [
+            gnutar
+            zstd
+            getent
+          ]
+        )
       } \
       --suffix PATH : ${
         lib.makeBinPath [
@@ -53,6 +58,6 @@ rustPlatform.buildRustPackage {
     description = "Runtime-managed systemd services from Nix flakes";
     license = lib.licenses.mit;
     mainProgram = "flakelet";
-    platforms = lib.platforms.linux;
+    platforms = lib.platforms.linux ++ [ "aarch64-darwin" ];
   };
 }

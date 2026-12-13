@@ -38,14 +38,22 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
+        let os = match std::env::consts::OS {
+            "macos" => "darwin",
+            os => os,
+        };
         Self {
             version: SCHEMA_VERSION,
-            system: format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
+            system: format!("{}-{os}", std::env::consts::ARCH),
             eval_user: None,
             cache_dir: "/var/cache/flakelet".into(),
             state_dir: "/var/lib/flakelet".into(),
             gcroot_dir: "/nix/var/nix/gcroots/flakelet".into(),
-            runtime_dir: "/run/flakelet".into(),
+            runtime_dir: if cfg!(target_os = "macos") {
+                "/var/run/flakelet".into()
+            } else {
+                "/run/flakelet".into()
+            },
             providers_dir: "/etc/flakelet/providers.d".into(),
             nixpkgs: None,
             adios: None,
@@ -143,6 +151,14 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn darwin_defaults() {
+        let cfg: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.system, format!("{}-darwin", std::env::consts::ARCH));
+        assert_eq!(cfg.runtime_dir, Path::new("/var/run/flakelet"));
+    }
 
     #[test]
     fn parse_config() {

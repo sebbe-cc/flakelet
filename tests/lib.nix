@@ -138,8 +138,9 @@ let
     generators.agents = "/bin/gen";
   };
 
-  # storePath turns a context-free store path string into a real dependency.
-  helloPath = flakeletLib.storePath (builtins.unsafeDiscardStringContext "${hello}");
+  # Use an input present during pure evaluation. A package output such as
+  # hello may only become available on the builder, after evaluation.
+  sourcePath = flakeletLib.storePath (builtins.unsafeDiscardStringContext "${adios}");
 in
 # Unknown keys, wrong value types and empty results are hard errors.
 assert
@@ -198,7 +199,7 @@ assert fails (
     impl = _: { services.web.serviceConfig.ExecStart = "/bin/true"; };
   }) { settings.typo = 1; }).units
 );
-assert builtins.hasContext helloPath;
+assert builtins.hasContext sourcePath;
 assert
   result.state == {
     folders =

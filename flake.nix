@@ -19,6 +19,7 @@
       systems = [
         "x86_64-linux"
         "aarch64-linux"
+        "aarch64-darwin"
       ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
     in
@@ -78,18 +79,57 @@
           };
       });
 
-      checks = forAllSystems (system: {
-        package = self.packages.${system}.flakelet;
-        lib = nixpkgs.legacyPackages.${system}.callPackage ./tests/lib.nix { adios = adios.outPath; };
-        vm = nixpkgs.legacyPackages.${system}.testers.runNixOSTest (
-          import ./tests/vm.nix {
-            flakeletModule = self.nixosModules.flakelet;
-            inherit (self.lib) buildArtifact;
-          }
-        );
-        vm-transfer = nixpkgs.legacyPackages.${system}.testers.runNixOSTest (
-          import ./tests/vm-transfer.nix { flakeletModule = self.nixosModules.flakelet; }
-        );
-      });
+      checks = forAllSystems (
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          package = self.packages.${system}.flakelet;
+        in
+        {
+          inherit package;
+        }
+        // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          lib = pkgs.callPackage ./tests/lib.nix { adios = adios.outPath; };
+          vm = pkgs.testers.runNixOSTest (
+            import ./tests/vm.nix {
+              flakeletModule = self.nixosModules.flakelet;
+              inherit (self.lib) buildArtifact;
+            }
+          );
+          vm-transfer = pkgs.testers.runNixOSTest (
+            import ./tests/vm-transfer.nix { flakeletModule = self.nixosModules.flakelet; }
+          );
+        }
+        // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+          cli = pkgs.runCommand "flakelet-darwin-cli" { nativeBuildInputs = [ package ]; } ''
+            flakelet --help > help
+            grep -F 'macOS supports only check, build and driver' help
+
+            expect_error() {
+              expected="$1"
+              shift
+              if flakelet "$@" 2>error; then
+                echo "unexpected success: flakelet $*" >&2
+                exit 1
+              fi
+              grep -F "$expected" error
+            }
+
+            # Off-machine commands can read a config and reach the evaluator.
+            echo '{"adios":"${adios}","flakelet_lib":"${./lib}"}' > config.json
+            expect_error 'no services with a flake reference' --config config.json driver
+            expect_error 'no services with a flake reference' --config config.json check
+            expect_error "service 'demo' is not configured" --config config.json build demo
+
+            # Host commands fail before even trying to read the config.
+            for command in update boot reconcile gc; do
+              expect_error 'macOS supports only' --config missing.json "$command"
+            done
+            expect_error 'macOS supports only' --config missing.json activate demo /nix/store/demo
+            expect_error 'macOS supports only' --config missing.json import -
+            touch "$out"
+          '';
+        }
+      );
     };
 }
