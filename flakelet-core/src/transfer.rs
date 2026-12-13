@@ -326,6 +326,8 @@ mod tests {
         );
     }
 
+    // Transfer requires GNU tar with Linux xattrs and is Linux-only.
+    #[cfg(target_os = "linux")]
     #[test]
     fn folder_roundtrip() {
         let tmp = tempfile::tempdir().unwrap();

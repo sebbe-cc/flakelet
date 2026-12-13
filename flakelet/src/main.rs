@@ -10,6 +10,16 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+const DARWIN_SUPPORT: &str =
+    "macOS supports only check, build and driver. Local service management is unavailable.";
+
+fn print_help(text: &str) {
+    if cfg!(target_os = "macos") {
+        println!("{DARWIN_SUPPORT}\n");
+    }
+    print!("{text}");
+}
+
 const USAGE: &str = "\
 flakelet - deploy systemd services from Nix flakes, evaluated at runtime
 
@@ -379,7 +389,7 @@ fn parse_args() -> std::result::Result<Option<Cli>, lexopt::Error> {
         match parser.next()? {
             Some(Long("config")) => config = Some(parser.value()?.into()),
             Some(Long("help")) | Some(Short('h')) => {
-                print!("{USAGE}");
+                print_help(USAGE);
                 return Ok(None);
             }
             Some(Value(v)) => break v.string()?,
@@ -410,7 +420,7 @@ fn parse_args() -> std::result::Result<Option<Cli>, lexopt::Error> {
     while let Some(arg) = parser.next()? {
         match arg {
             Long("help") | Short('h') => {
-                print!("{}", command_help(&command).unwrap_or(USAGE));
+                print_help(command_help(&command).unwrap_or(USAGE));
                 return Ok(None);
             }
             Long("force") => opts.force = true,
@@ -547,6 +557,11 @@ fn parse_args() -> std::result::Result<Option<Cli>, lexopt::Error> {
         "gc" => Cmd::Gc { keep },
         other => return Err(format!("unknown command '{other}'").into()),
     };
+    // Both check and build parse as Cmd::Check. Reject all host operations
+    // before loading the config, taking locks or registering a service.
+    if cfg!(target_os = "macos") && !matches!(command, Cmd::Check { .. } | Cmd::Driver { .. }) {
+        return Err(DARWIN_SUPPORT.into());
+    }
     let config_explicit = config.is_some();
     let config = match (machine, config) {
         (None, config) => {
@@ -579,7 +594,9 @@ fn run(cli: &Cli) -> Result<bool> {
             let config = flakelet_core::Config::load(path)?;
             // `check --config <rendered>` is the CI entry point. That config
             // describes another machine whose state dir is not ours.
-            if cli.config_explicit && matches!(cli.command, Cmd::Check { .. } | Cmd::Driver { .. })
+            if cfg!(target_os = "macos")
+                || (cli.config_explicit
+                    && matches!(cli.command, Cmd::Check { .. } | Cmd::Driver { .. }))
             {
                 Manager::off_machine(config)
             } else {
