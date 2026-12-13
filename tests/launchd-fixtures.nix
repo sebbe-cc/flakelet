@@ -65,6 +65,7 @@ in
 pkgs.linkFarm "launchd-fixtures" {
   inherit config one;
   two = build "two";
+  three = build "three";
   crash = build "crash";
   # Shorten the probe deadline for this deliberate failure.
   timeout = pkgs.runCommand "job-timeout" { } ''
