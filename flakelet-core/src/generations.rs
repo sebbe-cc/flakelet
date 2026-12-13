@@ -1,6 +1,6 @@
 use crate::error::{Error, Result};
+use crate::runtime::Units;
 use crate::state::write_json_atomic;
-use crate::systemd::Units;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::ErrorKind;
@@ -135,6 +135,26 @@ mod tests {
             state: None,
             created: 0,
         }
+    }
+
+    #[test]
+    fn read_legacy_linux_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("svc/gen-1");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("manifest.json"), r#"{
+            "version":1,"units":{"svc@.service":"/nix/store/template","svc-gen":"/nix/store/generator"},
+            "flake_url":"github:me/svc","flake_rev":"abc","settings_hash":"h",
+            "driver":"/nix/store/driver","artifact":"/nix/store/artifact","created":0
+        }"#).unwrap();
+        let recorded = Generations::new(tmp.path(), "svc").manifest(1).unwrap();
+        assert_eq!(
+            recorded.units["svc@.service"],
+            Path::new("/nix/store/template")
+        );
+        assert_eq!(recorded.units["svc-gen"], Path::new("/nix/store/generator"));
+        assert!(recorded.exports.is_null());
+        assert!(recorded.state.is_none());
     }
 
     #[test]

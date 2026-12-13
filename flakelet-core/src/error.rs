@@ -4,6 +4,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("{0} is unavailable for this runtime")]
+    UnsupportedOperation(&'static str),
     #[error("{context}: {source}")]
     Io {
         context: String,

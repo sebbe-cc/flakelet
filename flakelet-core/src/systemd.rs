@@ -4,7 +4,10 @@
 //! The exception is `X-RestartIfChanged=false`, for units whose running
 //! instances must drain (build agents).
 use crate::error::{Error, Result};
-use std::collections::BTreeMap;
+use crate::generations::Manifest;
+use crate::runtime::{Runtime, Transfer};
+// Preserve the original public paths for library users.
+pub use crate::runtime::{UnitState, Units};
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -13,9 +16,153 @@ use std::process::Command;
 pub const RUNTIME_UNIT_DIR: &str = "/run/systemd/system";
 const GENERATOR_DIR: &str = "/run/systemd/system-generators";
 
-/// Map of unit name -> unit file store path. Entries without a `.` are
-/// systemd generators.
-pub type Units = BTreeMap<String, PathBuf>;
+pub(crate) struct Systemd;
+
+impl Runtime for Systemd {
+    fn read_units(&self, name: &str, artifact: &Path) -> Result<Units> {
+        read_units(name, artifact)
+    }
+
+    fn switch(&self, old: &Units, new: &Units) -> Result<()> {
+        switch(old, new)
+    }
+
+    fn check_health(&self, name: &str, manifest: &Manifest) -> Result<()> {
+        health_check_run(name, &manifest.units)
+    }
+
+    fn start(&self, units: &Units, block: bool) -> Result<()> {
+        start(units, block)
+    }
+
+    fn remove(&self, units: &Units) -> Result<()> {
+        remove(units)
+    }
+
+    fn states(&self, units: &Units) -> Result<Vec<UnitState>> {
+        states(units)
+    }
+
+    fn transfer(&self) -> Result<&dyn Transfer> {
+        Ok(self)
+    }
+}
+
+impl Transfer for Systemd {
+    fn stop(&self, units: &Units) -> Result<()> {
+        stop(units)
+    }
+
+    fn load(&self, units: &Units) -> Result<()> {
+        load(units)
+    }
+
+    fn run_hook(&self, name: &str, unit: &str) -> Result<()> {
+        if !start_oneshot(unit)? {
+            return Err(Error::OneshotFailed {
+                service: name.into(),
+                unit: unit.into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+const UNIT_TYPES: &[&str] = &["service", "socket", "target", "timer", "path"];
+
+/// Unit dirs owned by the host; a runtime symlink would silently shadow them.
+const HOST_UNIT_DIRS: &[&str] = &[
+    "/etc/systemd/system",
+    "/usr/lib/systemd/system",
+    "/lib/systemd/system",
+];
+
+/// Enforce the service contract on unit names before anything is activated:
+/// names start with the entry name, only the supported unit types, and no
+/// shadowing of units the host already owns.
+fn validate_units(name: &str, units: &Units, host_dirs: &[PathBuf]) -> Result<()> {
+    for unit in units.keys() {
+        let ok = unit
+            .rsplit_once('.')
+            .is_some_and(|(base, suffix)| match suffix {
+                _ if !UNIT_TYPES.contains(&suffix) => false,
+                _ => {
+                    // `prefix` or `prefix@instance`, prefix being name or name-*
+                    let prefix = base.split_once('@').map_or(base, |(p, _)| p);
+                    base.matches('@').count() <= 1
+                        && (prefix == name || prefix.starts_with(&format!("{name}-")))
+                }
+            });
+        if !ok {
+            return Err(Error::InvalidUnitName {
+                service: name.into(),
+                unit: unit.clone(),
+            });
+        }
+        // An instance is also shadowed by a host-owned template.
+        let template = template_of(unit);
+        for candidate in std::iter::once(unit.as_str()).chain(template.as_deref()) {
+            if let Some(dir) = host_dirs.iter().find(|d| d.join(candidate).exists()) {
+                return Err(Error::HostUnitConflict {
+                    service: name.into(),
+                    unit: unit.clone(),
+                    path: dir.join(candidate),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_units(name: &str, artifact: &Path) -> Result<Units> {
+    let mut units = Units::new();
+    let units_dir = artifact.join("units");
+    let context = || format!("read {}", units_dir.display());
+    for entry in fs::read_dir(&units_dir).map_err(Error::io(context()))? {
+        let entry = entry.map_err(Error::io(context()))?;
+        let target = fs::canonicalize(entry.path()).map_err(Error::io(context()))?;
+        units.insert(entry.file_name().to_string_lossy().into_owned(), target);
+    }
+    if units.is_empty() {
+        return Err(Error::NoUnits(name.into()));
+    }
+    let host_dirs: Vec<PathBuf> = HOST_UNIT_DIRS.iter().map(PathBuf::from).collect();
+    validate_units(name, &units, &host_dirs)?;
+    // Generators travel with the units so switch and remove handle them.
+    let gen_dir = artifact.join("generators");
+    for entry in fs::read_dir(&gen_dir).into_iter().flatten().flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if !file.starts_with(&format!("{name}-")) || file.contains('.') {
+            return Err(Error::InvalidUnitName {
+                service: name.into(),
+                unit: file,
+            });
+        }
+        let target = fs::canonicalize(entry.path())
+            .map_err(Error::io(format!("read {}", gen_dir.display())))?;
+        units.insert(file, target);
+    }
+    Ok(units)
+}
+
+/// Start the optional `<name>-health.service` probe, then check for failed
+/// units. Readiness/liveness beyond that is the units' own business.
+fn health_check_run(name: &str, units: &Units) -> Result<()> {
+    let probe = format!("{name}-health.service");
+    if units.contains_key(&probe) && !start_oneshot(&probe)? {
+        return Err(Error::HealthCheckFailed {
+            service: name.into(),
+            unit: probe,
+        });
+    }
+    if let Some(unit) = failed(units)?.into_iter().next() {
+        return Err(Error::UnitFailed {
+            service: name.into(),
+            unit,
+        });
+    }
+    Ok(())
+}
 
 fn is_generator(unit: &str) -> bool {
     !unit.contains('.')
@@ -35,7 +182,7 @@ fn is_template(unit: &str) -> bool {
 }
 
 /// `foo@1.service` -> `foo@.service`.
-pub(crate) fn template_of(unit: &str) -> Option<String> {
+fn template_of(unit: &str) -> Option<String> {
     let (base, suffix) = unit.rsplit_once('.')?;
     let (prefix, instance) = base.split_once('@')?;
     (!instance.is_empty()).then(|| format!("{prefix}@.{suffix}"))
@@ -303,15 +450,6 @@ pub fn start_oneshot(unit: &str) -> Result<bool> {
     Ok(status.success())
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct UnitState {
-    pub unit: String,
-    /// ActiveState, e.g. active, inactive, failed.
-    pub active: String,
-    /// SubState, e.g. running, listening, dead.
-    pub sub: String,
-}
-
 /// State of every concrete unit of the service, template instances included.
 pub fn states(units: &Units) -> Result<Vec<UnitState>> {
     let names = concrete(units)?;
@@ -415,6 +553,85 @@ fn systemctl(args: &[&str]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::slice;
+
+    #[test]
+    fn unit_names_are_validated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host_dir = tmp.path().to_path_buf();
+        let units = |names: &[&str]| -> Units {
+            names
+                .iter()
+                .map(|n| (n.to_string(), "/nix/store/x".into()))
+                .collect()
+        };
+
+        let ok = units(&[
+            "web.service",
+            "web.socket",
+            "web-worker.timer",
+            "web-pre.target",
+            "web@.service",
+            "web-agent@.socket",
+            "web-agent@1.socket",
+        ]);
+        assert!(validate_units("web", &ok, slice::from_ref(&host_dir)).is_ok());
+
+        for bad in [
+            "webfoo.service",
+            "other.service",
+            "web.mount",
+            "web",
+            "web-x.swap",
+            "web-a@b@c.service",
+            "webx@.service",
+        ] {
+            assert!(
+                matches!(
+                    validate_units("web", &units(&[bad]), &[]),
+                    Err(Error::InvalidUnitName { .. })
+                ),
+                "{bad} should be rejected"
+            );
+        }
+
+        // A unit the host already owns must not be shadowed.
+        fs::write(host_dir.join("web.service"), "").unwrap();
+        assert!(matches!(
+            validate_units("web", &units(&["web.service"]), slice::from_ref(&host_dir)),
+            Err(Error::HostUnitConflict { .. })
+        ));
+        // An instance would be backed by a host template.
+        fs::write(host_dir.join("web-agent@.socket"), "").unwrap();
+        assert!(matches!(
+            validate_units("web", &units(&["web-agent@1.socket"]), &[host_dir]),
+            Err(Error::HostUnitConflict { .. })
+        ));
+    }
+
+    #[test]
+    fn artifact_keeps_templates_instances_and_generators() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let template = root.join("units/flakelet-test@.service");
+        fs::create_dir(root.join("units")).unwrap();
+        fs::write(&template, "").unwrap();
+        symlink(&template, root.join("units/flakelet-test@1.service")).unwrap();
+        let generator = root.join("generators/flakelet-test-extra");
+        fs::create_dir(root.join("generators")).unwrap();
+        fs::write(&generator, "").unwrap();
+
+        let units = Systemd.read_units("flakelet-test", root).unwrap();
+        assert_eq!(units["flakelet-test@.service"], template);
+        assert_eq!(units["flakelet-test@1.service"], template);
+        assert_eq!(units["flakelet-test-extra"], generator);
+        fs::write(root.join("generators/foreign"), "").unwrap();
+        assert!(matches!(
+            Systemd.read_units("flakelet-test", root),
+            Err(Error::InvalidUnitName { .. })
+        ));
+    }
 
     #[test]
     fn template_names() {
