@@ -1,7 +1,8 @@
 # flakelet
 
-Run systemd services from Nix flakes and update them independently of the
-host system.
+Run native services from Nix flakes and update them independently of the
+host system. Linux uses systemd. On Apple silicon Macs this fork supports
+[system LaunchDaemons](docs/reference/launchd.md) through the CLI.
 
 **Status: beta.** Functional and running production services, but the
 interface may still change.

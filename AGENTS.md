@@ -8,11 +8,12 @@ Fetch both remotes with `git fetch --multiple origin upstream` and inspect
 `git log --left-right upstream/main...origin/main`. Bring upstream changes
 in on a review branch.
 
-The Linux CLI manages systemd services. The Apple silicon CLI supports
-off-machine `check`, `build` and `driver` only. Supply a rendered config
-with `--config` or select a NixOS configuration with `--machine`. Use a
-builder for the system named in the config. Local activation, transfers
-and service state changes are unavailable on macOS.
+Linux uses systemd. Apple silicon uses the system launchd domain and a
+root-controlled runtime directory. The Mac CLI supports manual service
+management and explicit boot recovery. The host supplies the configuration,
+identities and state directories. See [LaunchDaemons](docs/reference/launchd.md).
+Transfers and purge are Linux-only. For off-machine checks, use a rendered
+configuration with `--config` or a NixOS configuration with `--machine`.
 
 Keep the Rust manager in `flakelet-core`, command parsing in `flakelet`,
 service rendering in `lib/` and host integration in `modules/`.
@@ -40,6 +41,9 @@ nix build --no-link -L .#checks.aarch64-linux.{package,lib}
 nix build --no-link -L .#checks.aarch64-darwin.cli
 out=$(nix build --no-link --print-out-paths .#checks.aarch64-darwin.launchd)
 /usr/bin/plutil -lint "$out"/prebuilt/units/*.plist "$out"/runtime/units/*.plist "$out"/escaped.plist
+
+# On an authorized test Mac with non-interactive sudo, run as a regular user.
+python3 tests/launchd-lifecycle.py
 ```
 
 To submit both Linux sets together through Gradient Build Requests, use
