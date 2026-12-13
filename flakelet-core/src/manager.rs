@@ -2,13 +2,13 @@ use crate::config::{Config, ServiceConfig, SCHEMA_VERSION};
 use crate::driver::DriverEntry;
 use crate::error::{Error, Result};
 use crate::generations::{Generations, Manifest};
+use crate::runtime::{self, Runtime, UnitState, Units};
 use crate::state::{
     unix_time, write_json_atomic, By, Change, Disabled, DisabledBy, Hold, Origin, State,
 };
 use crate::svcstate::StateInfo;
-use crate::systemd::Units;
 use crate::transfer::{self, ExportMeta};
-use crate::{driver, exports, lock, nix, settings, svcstate, systemd};
+use crate::{driver, exports, lock, nix, settings, svcstate};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -99,7 +99,7 @@ pub struct ServiceStatus {
     pub last_error: Option<String>,
     pub updating: bool,
     pub failed_units: Vec<String>,
-    pub unit_states: Vec<systemd::UnitState>,
+    pub unit_states: Vec<UnitState>,
     pub missing_providers: Vec<String>,
     pub state: Option<StateInfo>,
     pub export_blockers: Vec<String>,
@@ -140,6 +140,7 @@ pub struct Manager {
     /// Whether <state_dir> belongs to this config. False when checking
     /// another machine's rendered config.
     local: bool,
+    runtime: Option<Box<dyn Runtime>>,
 }
 
 impl Manager {
@@ -147,6 +148,7 @@ impl Manager {
         Self {
             config,
             local: true,
+            runtime: runtime::native(),
         }
     }
 
@@ -155,7 +157,22 @@ impl Manager {
         Self {
             config,
             local: false,
+            runtime: None,
         }
+    }
+
+    fn runtime(&self) -> Result<&dyn Runtime> {
+        self.runtime
+            .as_deref()
+            .ok_or(Error::UnsupportedOperation("local service management"))
+    }
+
+    fn require_update_support(&self, opts: &UpdateOpts) -> Result<()> {
+        let runtime = self.runtime()?;
+        if opts.restore_from.is_some() {
+            runtime.transfer()?;
+        }
+        Ok(())
     }
 
     pub fn load(config_path: &Path) -> Result<Self> {
@@ -183,7 +200,7 @@ impl Manager {
 
     fn set_disabled(&self, name: &str, st: &mut State, reason: &str, by: DisabledBy) -> Result<()> {
         if let Some(m) = self.current(name, st)? {
-            systemd::remove(&m.units)?;
+            self.runtime()?.remove(&m.units)?;
         }
         exports::unpublish(&self.config.runtime_dir, name)?;
         st.disabled = Some(Disabled {
@@ -195,6 +212,7 @@ impl Manager {
     }
 
     pub fn disable(&self, name: &str, reason: &str) -> Result<()> {
+        self.runtime()?;
         self.service(name)?;
         let _locks = self.locks(name, true, "disable")?;
         let mut st = State::load(&self.state_path(name))?;
@@ -203,6 +221,7 @@ impl Manager {
 
     /// Starts the current generation without evaluating.
     pub fn enable(&self, name: &str) -> Result<Option<u32>> {
+        let runtime = self.runtime()?;
         self.service(name)?;
         let _locks = self.locks(name, true, "enable")?;
         let mut st = State::load(&self.state_path(name))?;
@@ -215,7 +234,8 @@ impl Manager {
             return Ok(None);
         };
         exports::publish(&self.config.runtime_dir, name, &m.exports)?;
-        systemd::start(&m.units, true).and_then(|()| health_check_run(name, &m.units))?;
+        runtime.start(&m.units, true)?;
+        runtime.check_health(name, &m)?;
         st.save(&self.state_path(name))?;
         Ok(st.generation)
     }
@@ -307,6 +327,7 @@ impl Manager {
     }
 
     pub fn status(&self) -> Result<Vec<ServiceStatus>> {
+        let runtime = self.runtime()?;
         let mut names = self.service_names()?;
         for name in self.state_dirs()? {
             if !names.contains(&name) {
@@ -367,7 +388,7 @@ impl Manager {
                 Ok(cur) => {
                     status.export_blockers = self.export_blockers(&st, cur.as_ref());
                     if let Some(m) = cur {
-                        status.unit_states = systemd::states(&m.units).unwrap_or_default();
+                        status.unit_states = runtime.states(&m.units).unwrap_or_default();
                         status.failed_units = status
                             .unit_states
                             .iter()
@@ -392,6 +413,9 @@ impl Manager {
         let Some(m) = current else {
             return vec!["never deployed".into()];
         };
+        if let Err(e) = self.runtime().and_then(|r| r.transfer()) {
+            return vec![e.to_string()];
+        }
         let mut b = svcstate::blockers(m.state.as_ref(), &m.exports, &self.config.providers_dir);
         if st.degraded {
             b.push("running a degraded (cached) generation".into());
@@ -525,6 +549,7 @@ impl Manager {
         svc: &ServiceConfig,
         opts: UpdateOpts,
     ) -> Result<UpdateOutcome> {
+        self.require_update_support(&opts)?;
         validate_name(name)?;
         if self.config.services.contains_key(name) {
             return Err(Error::DeclaredService(name.into()));
@@ -546,6 +571,7 @@ impl Manager {
     /// Stop a service and delete its generations and state.
     /// Returns the state folders that still hold data.
     pub fn remove(&self, name: &str, purge: bool) -> Result<Vec<PathBuf>> {
+        let runtime = self.runtime()?;
         validate_name(name)?;
         if !self.service_dir(name).exists() {
             return Err(Error::NeverDeployed(name.into()));
@@ -554,7 +580,7 @@ impl Manager {
         let st = State::load(&self.state_path(name))?;
         let current = self.current(name, &st)?;
         if let Some(m) = &current {
-            systemd::remove(&m.units)?;
+            runtime.remove(&m.units)?;
         }
         exports::unpublish(&self.config.runtime_dir, name)?;
         Generations::new(&self.config.gcroot_dir, name).remove_all()?;
@@ -581,6 +607,7 @@ impl Manager {
 
     /// Remove declarative services that are no longer present in the host configuration.
     pub fn reconcile(&self) -> Result<Vec<String>> {
+        self.runtime()?;
         let mut removed = Vec::new();
         for name in self.state_dirs()? {
             if self.config.services.contains_key(&name) || self.manual_config_path(&name).exists() {
@@ -598,6 +625,7 @@ impl Manager {
     /// Re-link the units of all deployed services at boot, without evaluation.
     /// Returns the re-linked services and per-service failures.
     pub fn boot(&self) -> Result<(Vec<String>, Failures)> {
+        let runtime = self.runtime()?;
         let mut linked = Vec::new();
         let mut failed = Vec::new();
         for name in self.state_dirs()? {
@@ -610,7 +638,7 @@ impl Manager {
                     return Ok(false);
                 };
                 exports::publish(&self.config.runtime_dir, name, &m.exports)?;
-                systemd::start(&m.units, false)?;
+                runtime.start(&m.units, false)?;
                 Ok(true)
             };
             match relink(&name) {
@@ -624,6 +652,7 @@ impl Manager {
 
     /// Pin to the revision of the active generation.
     pub fn lock_service(&self, name: &str) -> Result<String> {
+        self.runtime()?;
         self.service(name)?;
         let _locks = self.locks(name, true, "lock")?;
         let mut st = State::load(&self.state_path(name))?;
@@ -637,6 +666,7 @@ impl Manager {
     }
 
     pub fn unlock_service(&self, name: &str) -> Result<()> {
+        self.runtime()?;
         self.service(name)?;
         let _locks = self.locks(name, true, "unlock")?;
         let mut st = State::load(&self.state_path(name))?;
@@ -645,6 +675,7 @@ impl Manager {
     }
 
     pub fn gc(&self, keep_override: Option<u32>) -> Result<Vec<(String, Vec<u32>)>> {
+        self.runtime()?;
         let _global = lock::acquire(&self.global_lock(), true, true, "gc")?;
         let mut pruned = Vec::new();
         for name in self.service_names()? {
@@ -673,6 +704,7 @@ impl Manager {
     }
 
     pub fn rollback(&self, name: &str) -> Result<u32> {
+        let runtime = self.runtime()?;
         self.service(name)?;
         let _locks = self.locks(name, true, "rollback")?;
         let mut st = State::load(&self.state_path(name))?;
@@ -685,7 +717,7 @@ impl Manager {
             .ok_or_else(|| Error::NoOlderGeneration(name.into()))?;
         let manifest = gens.manifest(target)?;
         exports::publish(&self.config.runtime_dir, name, &manifest.exports)?;
-        if let Err(e) = systemd::switch(&current.units, &manifest.units) {
+        if let Err(e) = runtime.switch(&current.units, &manifest.units) {
             exports::publish(&self.config.runtime_dir, name, &current.exports)?;
             return Err(e);
         }
@@ -702,6 +734,7 @@ impl Manager {
 
     /// Describe what `export` would write. Also the exportability check.
     pub fn export_meta(&self, name: &str) -> Result<(ExportMeta, Units)> {
+        self.runtime()?.transfer()?;
         let (svc, _) = self.service(name)?;
         let st = State::load(&self.state_path(name))?;
         let current = self.current(name, &st)?;
@@ -741,6 +774,8 @@ impl Manager {
         copy: bool,
         to: Option<&str>,
     ) -> Result<ExportMeta> {
+        let runtime = self.runtime()?;
+        let hooks = runtime.transfer()?;
         let _locks = self.locks(name, true, "export")?;
         let (meta, units) = self.export_meta(name)?;
         fs::create_dir_all(&self.config.cache_dir).map_err(Error::io("create cache dir"))?;
@@ -753,16 +788,11 @@ impl Manager {
         }
 
         eprintln!("{name}: stopping units");
-        systemd::stop(&units)?;
+        hooks.stop(&units)?;
         let collected = (|| {
             if let Some(unit) = &meta.state.dump {
                 eprintln!("{name}: running {unit}");
-                if !systemd::start_oneshot(unit)? {
-                    return Err(Error::OneshotFailed {
-                        service: name.into(),
-                        unit: unit.clone(),
-                    });
-                }
+                hooks.run_hook(name, unit)?;
             }
             transfer::provider_hooks(&meta.exports, &self.config.providers_dir, dir, false, false)?;
             for (i, folder) in meta.state.folders.iter().enumerate() {
@@ -774,7 +804,7 @@ impl Manager {
         let packed = collected.and_then(|()| transfer::pack(dir, out));
         if copy || packed.is_err() {
             eprintln!("{name}: starting units");
-            let started = systemd::start(&units, true);
+            let started = runtime.start(&units, true);
             packed?;
             started?;
             return Ok(meta);
@@ -798,6 +828,7 @@ impl Manager {
         settings: Option<Value>,
         mut opts: UpdateOpts,
     ) -> Result<(String, UpdateOutcome)> {
+        self.runtime()?.transfer()?;
         fs::create_dir_all(&self.config.cache_dir).map_err(Error::io("create cache dir"))?;
         let work =
             tempfile::tempdir_in(&self.config.cache_dir).map_err(Error::io("create import dir"))?;
@@ -877,6 +908,7 @@ impl Manager {
         dir: &Path,
         replace: bool,
     ) -> Result<()> {
+        let hooks = self.runtime()?.transfer()?;
         let meta = ExportMeta::load(dir)?;
         let Some(target) = &artifact.state else {
             return Err(Error::NotTransferable {
@@ -937,13 +969,8 @@ impl Manager {
             )?;
             if let Some(unit) = &target.restore {
                 eprintln!("{name}: running {unit}");
-                systemd::load(&artifact.units)?;
-                if !systemd::start_oneshot(unit)? {
-                    return Err(Error::OneshotFailed {
-                        service: name.into(),
-                        unit: unit.clone(),
-                    });
-                }
+                hooks.load(&artifact.units)?;
+                hooks.run_hook(name, unit)?;
             }
             Ok(())
         };
@@ -953,12 +980,13 @@ impl Manager {
             for folder in &target.folders {
                 transfer::clear_dir(&transfer::real_path(folder));
             }
-            let _ = systemd::stop(&artifact.units);
+            let _ = hooks.stop(&artifact.units);
         }
         result
     }
 
     pub fn update(&self, name: &str, opts: UpdateOpts) -> Result<UpdateOutcome> {
+        self.require_update_support(&opts)?;
         let (svc, origin) = self.service(name)?;
         if opts.flake.is_some() && svc.prebuilt.is_some() {
             return Err(Error::OverrideWithPrebuilt(name.into()));
@@ -1060,6 +1088,7 @@ impl Manager {
                 });
             }
         }
+        artifact.units = self.runtime()?.read_units(name, &artifact.out)?;
         read_contents(name, &mut artifact)?;
         self.check_conflicts(name, &artifact)?;
 
@@ -1144,6 +1173,7 @@ impl Manager {
         soft_refs: Vec<String>,
         by: &By,
     ) -> Result<UpdateOutcome> {
+        let runtime = self.runtime()?;
         let units = artifact.units.clone();
         // Commit the generation (gc roots) before touching any unit. Root the
         // flake source + inputs too, so re-evals work offline.
@@ -1176,8 +1206,9 @@ impl Manager {
         // Publish first so level-triggered providers without a provision
         // hook can act before the readiness probe needs them.
         exports::publish(&self.config.runtime_dir, name, &artifact.exports)?;
-        let result =
-            systemd::switch(&previous_units, &units).and_then(|()| health_check_run(name, &units));
+        let result = runtime
+            .switch(&previous_units, &units)
+            .and_then(|()| runtime.check_health(name, &manifest));
 
         if let Err(err) = result {
             let reason = err.to_string();
@@ -1187,10 +1218,12 @@ impl Manager {
                 Some(m) => exports::publish(&self.config.runtime_dir, name, &m.exports)?,
                 None => exports::unpublish(&self.config.runtime_dir, name)?,
             }
-            systemd::switch(&units, &previous_units).map_err(|e| Error::RollbackFailed {
-                service: name.into(),
-                source: Box::new(e),
-            })?;
+            runtime
+                .switch(&units, &previous_units)
+                .map_err(|e| Error::RollbackFailed {
+                    service: name.into(),
+                    source: Box::new(e),
+                })?;
             st.hold = Some(Hold {
                 reason: reason.clone(),
                 artifact: artifact.out,
@@ -1220,13 +1253,8 @@ impl Manager {
             let Some(m) = self.current(&other, &st)? else {
                 continue;
             };
-            if let Some(unit) = artifact.units.keys().find(|u| m.units.contains_key(*u)) {
-                return Err(Error::UnitConflict {
-                    service: name.into(),
-                    unit: unit.clone(),
-                    owner: other,
-                });
-            }
+            self.runtime()?
+                .check_conflicts(name, &artifact.units, &other, &m.units)?;
             exports::check_port_conflicts(name, &artifact.exports, &other, &m.exports)?;
         }
         Ok(())
@@ -1267,18 +1295,6 @@ impl ArtifactMeta {
     }
 }
 
-const UNIT_TYPES: &[&str] = &["service", "socket", "target", "timer", "path"];
-
-/// Unit dirs owned by the host; a runtime symlink would silently shadow them.
-const HOST_UNIT_DIRS: &[&str] = &[
-    "/etc/systemd/system",
-    "/usr/lib/systemd/system",
-    "/lib/systemd/system",
-];
-
-/// Enforce the service contract on unit names before anything is activated:
-/// names start with the entry name, only the supported unit types, and no
-/// shadowing of units the host already owns.
 /// The output attribute path is spliced into the driver expression;
 /// restrict it to dotted identifiers to rule out Nix code injection.
 fn validate_output(service: &str, output: &str) -> Result<()> {
@@ -1311,70 +1327,8 @@ fn validate_name(name: &str) -> Result<()> {
     }
 }
 
-fn validate_units(name: &str, units: &Units, host_dirs: &[PathBuf]) -> Result<()> {
-    for unit in units.keys() {
-        let ok = unit
-            .rsplit_once('.')
-            .is_some_and(|(base, suffix)| match suffix {
-                _ if !UNIT_TYPES.contains(&suffix) => false,
-                _ => {
-                    // `prefix` or `prefix@instance`, prefix being name or name-*
-                    let prefix = base.split_once('@').map_or(base, |(p, _)| p);
-                    base.matches('@').count() <= 1
-                        && (prefix == name || prefix.starts_with(&format!("{name}-")))
-                }
-            });
-        if !ok {
-            return Err(Error::InvalidUnitName {
-                service: name.into(),
-                unit: unit.clone(),
-            });
-        }
-        // An instance is also shadowed by a host-owned template.
-        let template = systemd::template_of(unit);
-        for candidate in std::iter::once(unit.as_str()).chain(template.as_deref()) {
-            if let Some(dir) = host_dirs.iter().find(|d| d.join(candidate).exists()) {
-                return Err(Error::HostUnitConflict {
-                    service: name.into(),
-                    unit: unit.clone(),
-                    path: dir.join(candidate),
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Read units/ and the optional exports from a built driver output.
+/// Read the optional exports and state from a built driver output.
 fn read_contents(name: &str, artifact: &mut Artifact) -> Result<()> {
-    let units_dir = artifact.out.join("units");
-    let context = || format!("read {}", units_dir.display());
-    for entry in fs::read_dir(&units_dir).map_err(Error::io(context()))? {
-        let entry = entry.map_err(Error::io(context()))?;
-        let target = fs::canonicalize(entry.path()).map_err(Error::io(context()))?;
-        artifact
-            .units
-            .insert(entry.file_name().to_string_lossy().into_owned(), target);
-    }
-    if artifact.units.is_empty() {
-        return Err(Error::NoUnits(name.into()));
-    }
-    let host_dirs: Vec<PathBuf> = HOST_UNIT_DIRS.iter().map(PathBuf::from).collect();
-    validate_units(name, &artifact.units, &host_dirs)?;
-    // Generators travel with the units so switch and remove handle them.
-    let gen_dir = artifact.out.join("generators");
-    for entry in fs::read_dir(&gen_dir).into_iter().flatten().flatten() {
-        let file = entry.file_name().to_string_lossy().into_owned();
-        if !file.starts_with(&format!("{name}-")) || file.contains('.') {
-            return Err(Error::InvalidUnitName {
-                service: name.into(),
-                unit: file,
-            });
-        }
-        let target = fs::canonicalize(entry.path())
-            .map_err(Error::io(format!("read {}", gen_dir.display())))?;
-        artifact.units.insert(file, target);
-    }
     artifact.exports = match fs::read_to_string(artifact.out.join("exports.json")) {
         Ok(data) => serde_json::from_str(&data)
             .map_err(Error::json(format!("corrupt exports.json of {name}")))?,
@@ -1389,25 +1343,6 @@ fn read_contents(name: &str, artifact: &mut Artifact) -> Result<()> {
         Err(e) if e.kind() == ErrorKind::NotFound => None,
         Err(e) => return Err(Error::io(format!("read state.json of {name}"))(e)),
     };
-    Ok(())
-}
-
-/// Start the optional `<name>-health.service` probe, then check for failed
-/// units. Readiness/liveness beyond that is the units' own business.
-fn health_check_run(name: &str, units: &Units) -> Result<()> {
-    let probe = format!("{name}-health.service");
-    if units.contains_key(&probe) && !systemd::start_oneshot(&probe)? {
-        return Err(Error::HealthCheckFailed {
-            service: name.into(),
-            unit: probe,
-        });
-    }
-    if let Some(unit) = systemd::failed(units)?.into_iter().next() {
-        return Err(Error::UnitFailed {
-            service: name.into(),
-            unit,
-        });
-    }
     Ok(())
 }
 
@@ -1448,13 +1383,16 @@ mod tests {
     use super::*;
 
     fn manager(dir: &Path) -> Manager {
-        Manager::new(Config {
+        let mut manager = Manager::new(Config {
             state_dir: dir.join("state"),
             gcroot_dir: dir.join("gcroots"),
             cache_dir: dir.join("cache"),
             runtime_dir: dir.join("run"),
+            providers_dir: dir.join("providers"),
             ..Config::default()
-        })
+        });
+        manager.runtime = Some(Box::new(TestRuntime::default()));
+        manager
     }
 
     #[test]
@@ -1569,58 +1507,208 @@ mod tests {
         }
     }
 
-    #[test]
-    fn unit_names_are_validated() {
-        let tmp = tempfile::tempdir().unwrap();
-        let host_dir = tmp.path().to_path_buf();
-        let units = |names: &[&str]| -> Units {
-            names
-                .iter()
-                .map(|n| (n.to_string(), "/nix/store/x".into()))
-                .collect()
-        };
+    #[derive(Default, Clone)]
+    struct TestRuntime {
+        calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        fail_switch: bool,
+        fail_rollback: bool,
+    }
 
-        let ok = units(&[
-            "web.service",
-            "web.socket",
-            "web-worker.timer",
-            "web-pre.target",
-            "web@.service",
-            "web-agent@.socket",
-            "web-agent@1.socket",
-        ]);
-        assert!(validate_units("web", &ok, slice::from_ref(&host_dir)).is_ok());
-
-        for bad in [
-            "webfoo.service",
-            "other.service",
-            "web.mount",
-            "web",
-            "web-x.swap",
-            "web-a@b@c.service",
-            "webx@.service",
-        ] {
-            assert!(
-                matches!(
-                    validate_units("web", &units(&[bad]), &[]),
-                    Err(Error::InvalidUnitName { .. })
-                ),
-                "{bad} should be rejected"
-            );
+    impl Runtime for TestRuntime {
+        fn read_units(&self, name: &str, artifact: &Path) -> Result<Units> {
+            Ok(Units::from([(name.into(), artifact.to_owned())]))
         }
 
-        // A unit the host already owns must not be shadowed.
-        fs::write(host_dir.join("web.service"), "").unwrap();
+        fn switch(&self, old: &Units, new: &Units) -> Result<()> {
+            fn revision(units: &Units) -> &str {
+                units
+                    .values()
+                    .next()
+                    .map_or("none", |path| path.file_name().unwrap().to_str().unwrap())
+            }
+            let (from, to) = (revision(old), revision(new));
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("switch {from} -> {to}"));
+            if (self.fail_switch && to == "bad") || (self.fail_rollback && from == "bad") {
+                return Err(Error::UnitFailed {
+                    service: "web".into(),
+                    unit: to.into(),
+                });
+            }
+            Ok(())
+        }
+
+        fn check_health(&self, name: &str, manifest: &Manifest) -> Result<()> {
+            let path = &manifest.units[name];
+            assert_eq!(path, &manifest.artifact);
+            self.calls.lock().unwrap().push(format!(
+                "health {}",
+                path.file_name().unwrap().to_string_lossy()
+            ));
+            if path.ends_with("bad") {
+                return Err(Error::HealthCheckFailed {
+                    service: name.into(),
+                    unit: "probe".into(),
+                });
+            }
+            Ok(())
+        }
+
+        fn start(&self, _: &Units, _: bool) -> Result<()> {
+            panic!("unexpected start")
+        }
+        fn remove(&self, _: &Units) -> Result<()> {
+            panic!("unexpected remove")
+        }
+        fn states(&self, _: &Units) -> Result<Vec<UnitState>> {
+            panic!("unexpected status")
+        }
+    }
+
+    fn update(mgr: &mut Manager, rev: &str) -> Result<UpdateOutcome> {
+        let artifact = mgr.config.cache_dir.join(rev);
+        fs::create_dir_all(&artifact).unwrap();
+        write_json_atomic(
+            &artifact.join("exports.json"),
+            &serde_json::json!({"revision":rev}),
+        )
+        .unwrap();
+        mgr.config.services.insert(
+            "web".into(),
+            ServiceConfig {
+                prebuilt: Some(artifact),
+                ..Default::default()
+            },
+        );
+        mgr.update("web", UpdateOpts::default())
+    }
+
+    #[test]
+    fn switch_and_health_failures_restore_previous_generation_and_hold_candidate() {
+        for fail_switch in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut mgr = manager(tmp.path());
+            let runtime = TestRuntime {
+                fail_switch,
+                ..Default::default()
+            };
+            mgr.runtime = Some(Box::new(runtime.clone()));
+            assert_eq!(
+                update(&mut mgr, "good").unwrap(),
+                UpdateOutcome::Updated { generation: 1 }
+            );
+            let previous = State::load(&mgr.state_path("web")).unwrap();
+            let UpdateOutcome::RolledBack { reason } = update(&mut mgr, "bad").unwrap() else {
+                panic!("expected rollback")
+            };
+
+            let state = State::load(&mgr.state_path("web")).unwrap();
+            assert_eq!(state.generation, Some(1));
+            assert_eq!(state.changed, previous.changed);
+            assert_eq!(state.last_error.as_ref(), Some(&reason));
+            assert!(state.held_for(&mgr.config.cache_dir.join("bad")).is_some());
+            assert_eq!(
+                Generations::new(&mgr.config.gcroot_dir, "web")
+                    .list()
+                    .unwrap(),
+                [1]
+            );
+            assert_eq!(
+                serde_json::from_slice::<Value>(
+                    &fs::read(mgr.config.runtime_dir.join("exports/web.json")).unwrap()
+                )
+                .unwrap(),
+                serde_json::json!({"revision":"good"})
+            );
+            assert_eq!(
+                update(&mut mgr, "bad").unwrap(),
+                UpdateOutcome::Held { reason }
+            );
+
+            let mut expected = vec!["switch none -> good", "health good", "switch good -> bad"];
+            if !fail_switch {
+                expected.push("health bad");
+            }
+            expected.push("switch bad -> good");
+            assert_eq!(*runtime.calls.lock().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn failed_first_activation_unpublishes_exports_and_removes_candidate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mgr = manager(tmp.path());
+        let runtime = TestRuntime::default();
+        mgr.runtime = Some(Box::new(runtime.clone()));
         assert!(matches!(
-            validate_units("web", &units(&["web.service"]), slice::from_ref(&host_dir)),
-            Err(Error::HostUnitConflict { .. })
+            update(&mut mgr, "bad"),
+            Ok(UpdateOutcome::RolledBack { .. })
         ));
-        // An instance would be backed by a host template.
-        fs::write(host_dir.join("web-agent@.socket"), "").unwrap();
+        assert_eq!(
+            *runtime.calls.lock().unwrap(),
+            ["switch none -> bad", "health bad", "switch bad -> none"]
+        );
+        assert!(!mgr.config.runtime_dir.join("exports/web.json").exists());
+        assert_eq!(
+            State::load(&mgr.state_path("web")).unwrap().generation,
+            None
+        );
+        assert!(Generations::new(&mgr.config.gcroot_dir, "web")
+            .list()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn rollback_failure_is_reported_and_persisted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mgr = manager(tmp.path());
+        let runtime = TestRuntime {
+            fail_rollback: true,
+            ..Default::default()
+        };
+        mgr.runtime = Some(Box::new(runtime.clone()));
+        update(&mut mgr, "good").unwrap();
+        let error = update(&mut mgr, "bad").unwrap_err();
+        assert!(matches!(error, Error::RollbackFailed { .. }));
+        let state = State::load(&mgr.state_path("web")).unwrap();
+        assert_eq!(state.generation, Some(1));
+        assert_eq!(state.last_error, Some(error.to_string()));
+        assert_eq!(
+            *runtime.calls.lock().unwrap(),
+            [
+                "switch none -> good",
+                "health good",
+                "switch good -> bad",
+                "health bad",
+                "switch bad -> good"
+            ]
+        );
+    }
+
+    #[test]
+    fn unsupported_operations_fail_before_mutation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = manager(tmp.path());
+        let archive = tmp.path().join("archive");
         assert!(matches!(
-            validate_units("web", &units(&["web-agent@1.socket"]), &[host_dir]),
-            Err(Error::HostUnitConflict { .. })
+            mgr.import(&archive, None, None, UpdateOpts::default()),
+            Err(Error::UnsupportedOperation(_))
         ));
+        assert!(matches!(
+            mgr.export("web", &archive, false, None),
+            Err(Error::UnsupportedOperation(_))
+        ));
+        let mgr = Manager::off_machine(mgr.config);
+        assert!(matches!(
+            mgr.deploy("web", &ServiceConfig::default(), UpdateOpts::default()),
+            Err(Error::UnsupportedOperation(_))
+        ));
+        assert!(matches!(mgr.boot(), Err(Error::UnsupportedOperation(_))));
+        assert!(matches!(mgr.status(), Err(Error::UnsupportedOperation(_))));
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
     }
 
     #[test]

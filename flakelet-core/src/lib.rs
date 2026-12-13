@@ -6,9 +6,11 @@ pub mod generations;
 pub mod lock;
 pub mod manager;
 pub mod nix;
+pub mod runtime;
 pub mod settings;
 pub mod state;
 pub mod svcstate;
+#[cfg(target_os = "linux")]
 pub mod systemd;
 pub mod transfer;
 
