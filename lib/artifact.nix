@@ -34,13 +34,18 @@ let
 in
 pkgs.linkFarm "flakelet-${name}" (
   {
-    "meta.json" = json "meta.json" {
-      version = 1;
-      inherit name;
-      flake_url = flakeUrl;
-      flake_rev = flakeRev;
-      settings_hash = settingsHash;
-    };
+    "meta.json" = json "meta.json" (
+      {
+        version = 1;
+        inherit name;
+        flake_url = flakeUrl;
+        flake_rev = flakeRev;
+        settings_hash = settingsHash;
+      }
+      // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+        inherit (pkgs.stdenv.hostPlatform) system;
+      }
+    );
     "state.json" = json "state.json" evaluated.state;
     units = pkgs.linkFarm "flakelet-${name}-units" evaluated.units;
   }
@@ -49,5 +54,8 @@ pkgs.linkFarm "flakelet-${name}" (
   }
   // pkgs.lib.optionalAttrs (evaluated ? exports) {
     "exports.json" = json "exports.json" (resolveExports evaluated.exports);
+  }
+  // pkgs.lib.optionalAttrs (evaluated ? health) {
+    "health.json" = json "health.json" evaluated.health;
   }
 )

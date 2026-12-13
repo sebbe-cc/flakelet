@@ -38,6 +38,9 @@ default abort the update.
 
 ## `impl` return value
 
+The target package set selects the format. For Apple silicon, see
+[LaunchDaemon artifacts](launchd.md). The following options describe Linux.
+
 All keys optional. Unknown keys are errors. At least one unit must result.
 
 | key             | type                                  |
