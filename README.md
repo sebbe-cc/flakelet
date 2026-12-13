@@ -60,6 +60,8 @@ Guides
   health checks, state, exports, secrets
 - [Host setup](docs/guides/host-setup.md): NixOS module, private flakes,
   CI, prebuilt artifacts, day-to-day commands
+- [Apple silicon release checks](docs/guides/darwin-release.md) cover the
+  support matrix, native updates and offline boot in a disposable VM.
 - [Moving a service](docs/guides/moving-a-service.md): export and import
 
 Reference

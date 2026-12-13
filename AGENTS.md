@@ -56,6 +56,10 @@ To submit both Linux sets together through Gradient Build Requests, use
 gradient build --project fleet --no-link 'checks.x86_64-linux.*,checks.aarch64-linux.package,checks.aarch64-linux.lib'
 ```
 
+For a Mac release, follow [the release checks](docs/guides/darwin-release.md).
+The VM gate changes the system profile and runs Nix garbage collection.
+It requires a fresh, disposable guest. Never run it on a fleet host.
+
 For Gradient integration see `/home/seb/repos/t3/infra/fleet-t3/skills/gradient-ci/SKILL.md`.
 
 ## Upgrades

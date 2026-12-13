@@ -134,6 +134,14 @@ evaluation inputs can affect multiple services. Removing a declaration
 removes the job and its generation roots. Keep Flakelet enabled while
 withdrawing the last service so the host can reconcile it.
 
+To decommission the host job, apply the empty declaration set first.
+Confirm the service labels, exports and generation roots have gone, then
+disable the module in a second switch. The host owns the evaluator account
+and application data. The nix-darwin version in the test fixture skips
+automatic deletion of accounts with IDs at or below 501, including the
+default evaluator ID. The [disposable VM test](../guides/darwin-release.md)
+reserves a higher ID and explicitly retires that test account.
+
 With `autoUpdate.enable = true`, choose `minutely`, `hourly` or
 `daily` (default). Hourly and daily windows start on UTC boundaries.
 The stable per-host, per-service offset lies in the half-open interval
