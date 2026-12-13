@@ -1,8 +1,9 @@
 # CLI reference
 
 `flakelet [--config <file>] <command> [options]`. Default config is
-`/etc/flakelet/config.json`. Mutating commands need root. `check`, `build`,
-`driver`, `status`, `diff` do not. `flakelet <command> --help` prints the
+`/etc/flakelet/config.json`. Mutating commands need root. Use an ordinary
+account for `check`, `build` and `driver`. On macOS, reading local service
+status also requires root. `flakelet <command> --help` prints the
 same information with examples.
 
 ## Deploying
@@ -20,6 +21,7 @@ same information with examples.
 | `reconcile` | remove declarative entries no longer in config.json |
 | `gc [--keep <n>]` | prune generations beyond `keepGenerations` (or `<n>`) for all entries |
 | `boot` | relink current generations; run by `flakelet-boot.service` |
+| `host-sync` | macOS only. Reconcile declarations, restore enabled generations at boot and apply due changes. See [the host job](launchd.md#configure-a-mac). |
 
 ## Inspecting
 
@@ -36,10 +38,11 @@ same information with examples.
 | `check [<name>…] [--build] [--gc-roots-dir <dir>] [--machine <m> [--flake <ref>]]` | evaluate without touching state; `--build` also builds; warns about `requires.*` claims without provider |
 | `build <name>… [--out-link <dir>] [--machine <m> [--flake <ref>]]` | like `check --build` with result symlinks (default dir `.`) |
 
-`--machine <m>` renders the config from
-`nixosConfigurations.<m>.config.services.flakelets.configFile` of `--flake`
-(default: current directory) instead of reading `--config`. Manual entries
-are only visible on their machine.
+`--machine <m>` selects `nixosConfigurations.<m>` in the flake supplied
+with `--flake` (the current directory by default). `--machine darwin:<m>`
+selects `darwinConfigurations.<m>`. Both build only
+`config.services.flakelets.configFile` before evaluating the requested services.
+Use one of `--config` and `--machine`. Manual entries are local to the host.
 
 ## Moving state
 

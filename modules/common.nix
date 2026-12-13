@@ -1,5 +1,5 @@
 # Platform-agnostic options and rendering of /etc/flakelet/config.json.
-# Unit wiring lives in the platform modules (nixos.nix, later darwin/system-manager).
+# Unit wiring lives in the platform modules.
 {
   config,
   lib,
@@ -18,7 +18,7 @@ let
       inherit description;
     };
 
-  serviceModule = {
+  serviceModule = { config, ... }: {
     options = {
       flake = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
@@ -59,11 +59,12 @@ let
         interval = lib.mkOption {
           type = lib.types.str;
           default = "daily";
-          description = "systemd calendar expression.";
+          description = "A systemd calendar expression on Linux, or minutely, hourly or daily on Darwin.";
         };
         randomizedDelay = lib.mkOption {
           type = lib.types.str;
-          default = "1h";
+          default =
+            if pkgs.stdenv.hostPlatform.isDarwin && config.autoUpdate.interval == "minutely" then "0" else "1h";
           description = ''
             Spread timer firings across the fleet, so an update does not
             restart a service on every host at once. Each host keeps a stable
@@ -76,7 +77,14 @@ let
 in
 {
   options.services.flakelets = {
-    enable = lib.mkEnableOption "flakelet, runtime-managed systemd services from Nix flakes";
+    enable = lib.mkEnableOption "runtime-managed native services from Nix flakes";
+
+    platformConfig = lib.mkOption {
+      type = lib.types.attrs;
+      internal = true;
+      default = { };
+      description = "Platform-specific host fields for the runtime.";
+    };
 
     package = lib.mkOption {
       type = lib.types.package;
@@ -141,38 +149,41 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    services.flakelets.configFile = json.generate "flakelet-config.json" {
-      version = 1;
-      system = pkgs.stdenv.hostPlatform.system;
-      eval_user = "flakelet";
-      nixpkgs = "${cfg.nixpkgs}";
-      adios = "${cfg.adios}";
-      flakelet_lib = "${cfg.flakeletLib}";
-      extra_modules = map (p: "${p}") cfg.extraModules;
-      eval = {
-        workers = cfg.eval.workers;
-        max_memory_mb = cfg.eval.maxMemoryMb;
-      };
-      credentials = {
-        netrc_file = cfg.credentials.netrcFile;
-        access_tokens_file = cfg.credentials.accessTokensFile;
-        ssh_key_file = cfg.credentials.sshKeyFile;
-        ssh_known_hosts_file = cfg.credentials.sshKnownHostsFile;
-      };
-      services = lib.mapAttrs (
-        _: svc:
-        lib.filterAttrs (_: v: v != null) {
-          inherit (svc)
-            flake
-            output
-            settings
-            prebuilt
-            ;
-          input_overrides = svc.inputOverrides;
-          keep_generations = svc.keepGenerations;
-        }
-      ) cfg.services;
-    };
+    services.flakelets.configFile = json.generate "flakelet-config.json" (
+      {
+        version = 1;
+        system = pkgs.stdenv.hostPlatform.system;
+        eval_user = "flakelet";
+        nixpkgs = "${cfg.nixpkgs}";
+        adios = "${cfg.adios}";
+        flakelet_lib = "${cfg.flakeletLib}";
+        extra_modules = map (p: "${p}") cfg.extraModules;
+        eval = {
+          workers = cfg.eval.workers;
+          max_memory_mb = cfg.eval.maxMemoryMb;
+        };
+        credentials = {
+          netrc_file = cfg.credentials.netrcFile;
+          access_tokens_file = cfg.credentials.accessTokensFile;
+          ssh_key_file = cfg.credentials.sshKeyFile;
+          ssh_known_hosts_file = cfg.credentials.sshKnownHostsFile;
+        };
+        services = lib.mapAttrs (
+          _: svc:
+          lib.filterAttrs (_: v: v != null) {
+            inherit (svc)
+              flake
+              output
+              settings
+              prebuilt
+              ;
+            input_overrides = svc.inputOverrides;
+            keep_generations = svc.keepGenerations;
+          }
+        ) cfg.services;
+      }
+      // cfg.platformConfig
+    );
 
     assertions = lib.mapAttrsToList (name: svc: {
       assertion = (svc.flake == null) != (svc.prebuilt == null);

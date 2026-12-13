@@ -1,6 +1,8 @@
 # Host options reference (`services.flakelets`)
 
-For examples see [Host setup](../guides/host-setup.md).
+For examples see [NixOS host setup](../guides/host-setup.md) and
+[nix-darwin host setup](launchd.md#configure-a-mac). The systemd units
+and calendar expressions below apply to Linux.
 
 | option                        | type                | default              | meaning |
 | ----------------------------- | ------------------- | -------------------- | ------- |

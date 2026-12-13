@@ -14,7 +14,7 @@ const DARWIN_LIMIT: &str = "State transfer and purge are unavailable on macOS.";
 
 fn print_help(text: &str) {
     if cfg!(target_os = "macos") {
-        println!("macOS manages system LaunchDaemons. {DARWIN_LIMIT}\n");
+        println!("macOS manages system LaunchDaemons. {DARWIN_LIMIT}\n  host-sync             Restore, reconcile and run due host updates\n");
     }
     print!("{text}");
 }
@@ -57,7 +57,7 @@ Commands:
 
 Options:
   --config <file>       Config file (default: /etc/flakelet/config.json)
-  --machine <name>      Use the flakelet config of nixosConfigurations.<name> from --flake
+  --machine <name>      Select a NixOS machine, or darwin:<name> for nix-darwin, from --flake
                         (default: the flake in the current directory) instead of --config
   --build               Also build the evaluated artifacts (check)
   --out-link <dir>      Directory for per-service result symlinks (build)
@@ -269,6 +269,8 @@ Examples:
 }
 
 enum Cmd {
+    #[cfg(target_os = "macos")]
+    HostSync,
     Update {
         names: Vec<String>,
         opts: UpdateOpts,
@@ -337,7 +339,7 @@ enum Cmd {
 /// Where the flakelet configuration comes from.
 enum ConfigSource {
     File(PathBuf),
-    /// A nixosConfiguration in a flake (`--machine`, off-machine check).
+    /// A host configuration in a flake (`--machine`, off-machine check).
     Machine {
         flake: String,
         name: String,
@@ -469,6 +471,8 @@ fn parse_args() -> std::result::Result<Option<Cli>, lexopt::Error> {
             Cmd::Update { names, opts }
         }
         "boot" => Cmd::Boot,
+        #[cfg(target_os = "macos")]
+        "host-sync" if names.is_empty() => Cmd::HostSync,
         "deploy" => Cmd::Deploy {
             name: one_name(&names)?,
             svc: Box::new(ServiceConfig {
@@ -574,13 +578,35 @@ fn parse_args() -> std::result::Result<Option<Cli>, lexopt::Error> {
                 name,
             }
         }
-        (Some(_), None) => return Err("--machine is only supported for check and driver".into()),
+        (Some(_), None) => {
+            return Err("--machine is only supported for check, build and driver".into())
+        }
     };
     Ok(Some(Cli {
         config,
         config_explicit,
         command,
     }))
+}
+
+fn machine_attr(name: &str) -> String {
+    let (outputs, host) = match name.strip_prefix("darwin:") {
+        Some(host) => ("darwinConfigurations", host),
+        None => ("nixosConfigurations", name),
+    };
+    format!("{outputs}.{host}.config.services.flakelets.configFile")
+}
+
+#[test]
+fn machine_namespace_is_explicit_across_platforms() {
+    assert_eq!(
+        machine_attr("web"),
+        "nixosConfigurations.web.config.services.flakelets.configFile"
+    );
+    assert_eq!(
+        machine_attr("darwin:mac"),
+        "darwinConfigurations.mac.config.services.flakelets.configFile"
+    );
 }
 
 fn run(cli: &Cli) -> Result<bool> {
@@ -604,13 +630,14 @@ fn run(cli: &Cli) -> Result<bool> {
         }
         // Off-machine: build the machine's rendered config.json from its flake.
         ConfigSource::Machine { flake, name } => {
-            let path = Nix::new(&flakelet_core::Config::default(), None).build_attr(&format!(
-                "{flake}#nixosConfigurations.{name}.config.services.flakelets.configFile"
-            ))?;
+            let path = Nix::new(&flakelet_core::Config::default(), None)
+                .build_attr(&format!("{flake}#{}", machine_attr(name)))?;
             Manager::off_machine(flakelet_core::Config::load(&path)?)
         }
     };
     match &cli.command {
+        #[cfg(target_os = "macos")]
+        Cmd::HostSync => return mgr.sync_host(),
         Cmd::Update { names, opts } => {
             let names = if names.is_empty() {
                 for removed in mgr.reconcile()? {
