@@ -250,10 +250,13 @@ impl Job {
         Ok(())
     }
 
+    fn running_with(&self, artifact: &Artifact) -> Result<bool> {
+        Ok(self.status()?.is_some_and(|s| s.running().is_some())
+            && fs::read(&self.path).is_ok_and(|s| s == artifact.plist))
+    }
+
     fn install(&self, artifact: &Artifact) -> Result<()> {
-        if self.status()?.is_some_and(|s| s.running().is_some())
-            && fs::read(&self.path).is_ok_and(|s| s == artifact.plist)
-        {
+        if self.running_with(artifact)? {
             return Ok(());
         }
         self.unload()?;
@@ -376,6 +379,16 @@ impl Runtime for Launchd {
             format!("{label}.plist"),
             artifact.to_owned(),
         )]))
+    }
+
+    fn same_units(&self, old: &Units, new: &Units) -> Result<bool> {
+        let (label, root) = entry(old)?;
+        let (job, candidate) = self.load(new)?;
+        // A probe can change without changing the plist. If the previous
+        // artifact is unavailable, take the normal activation path.
+        Ok(label == job.label
+            && Artifact::load(label, root).is_ok_and(|previous| previous == candidate)
+            && job.running_with(&candidate)?)
     }
 
     fn switch(&self, old: &Units, new: &Units) -> Result<()> {

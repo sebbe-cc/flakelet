@@ -1266,15 +1266,7 @@ impl Manager {
             st.last_error = None;
             return Ok(UpdateOutcome::UpToDate);
         }
-        self.activate(
-            name,
-            svc,
-            st,
-            current.as_ref(),
-            artifact,
-            soft_refs,
-            &opts.by,
-        )
+        self.activate(name, svc, st, current.as_ref(), artifact, soft_refs, opts)
     }
 
     /// Render, store, evaluate and build the driver expression for one service.
@@ -1324,8 +1316,7 @@ impl Manager {
         })
     }
 
-    /// Commit the artifact as a new generation and switch the units over,
-    /// rolling back to `previous` if activation fails.
+    /// Record every new revision, switching the runtime only if necessary.
     #[allow(clippy::too_many_arguments)]
     fn activate(
         &self,
@@ -1335,10 +1326,9 @@ impl Manager {
         previous: Option<&Manifest>,
         artifact: Artifact,
         soft_refs: Vec<String>,
-        by: &By,
+        opts: &UpdateOpts,
     ) -> Result<UpdateOutcome> {
         let runtime = self.runtime()?;
-        let units = artifact.units.clone();
         // Commit the generation (gc roots) before touching any unit. Root the
         // flake source + inputs too, so re-evals work offline.
         let gens = Generations::new(&self.config.gcroot_dir, name);
@@ -1347,74 +1337,90 @@ impl Manager {
         extra_roots.extend(artifact.flake_roots);
         let manifest = Manifest {
             version: SCHEMA_VERSION,
-            units: units.clone(),
-            flake_url: artifact.flake_url.clone(),
-            flake_rev: artifact.flake_rev.clone(),
-            settings_hash: artifact.settings_hash.clone(),
+            units: artifact.units,
+            flake_url: artifact.flake_url,
+            flake_rev: artifact.flake_rev,
+            settings_hash: artifact.settings_hash,
             driver: artifact.driver,
-            artifact: artifact.out.clone(),
-            exports: artifact.exports.clone(),
-            state: artifact.state.clone(),
+            artifact: artifact.out,
+            exports: artifact.exports,
+            state: artifact.state,
             created: unix_time(),
         };
-        exports::provision(
-            name,
-            &artifact.exports,
-            &self.config.providers_dir,
-            &self.service_dir(name),
-        )?;
+        let metadata_only = match previous {
+            Some(old)
+                if !opts.force && !st.degraded && st.disabled.is_none() && st.pending.is_none() =>
+            {
+                old.exports == manifest.exports
+                    && old.state == manifest.state
+                    && runtime.same_units(&old.units, &manifest.units)?
+            }
+            _ => false,
+        };
+        if !metadata_only {
+            exports::provision(
+                name,
+                &manifest.exports,
+                &self.config.providers_dir,
+                &self.service_dir(name),
+            )?;
+        }
         let generation = gens.create(&manifest, &extra_roots)?;
 
-        eprintln!("{name}: activating generation {generation}");
-        let previous_units = previous.map(|m| m.units.clone()).unwrap_or_default();
-        // Publish first so level-triggered providers without a provision
-        // hook can act before the readiness probe needs them.
-        if runtime.recover_switches() {
-            st.pending = Some(PendingSwitch {
-                target: generation,
-                fresh: true,
-            });
-            st.save(&self.state_path(name))?;
-        }
-        let result = exports::publish(&self.config.runtime_dir, name, &artifact.exports)
-            .and_then(|()| runtime.switch(&previous_units, &units))
-            .and_then(|()| runtime.check_health(name, &manifest));
+        if metadata_only {
+            eprintln!("{name}: recording metadata-only generation {generation}");
+        } else {
+            let units = &manifest.units;
+            eprintln!("{name}: activating generation {generation}");
+            let previous_units = previous.map(|m| m.units.clone()).unwrap_or_default();
+            // Publish first so level-triggered providers without a provision
+            // hook can act before the readiness probe needs them.
+            if runtime.recover_switches() {
+                st.pending = Some(PendingSwitch {
+                    target: generation,
+                    fresh: true,
+                });
+                st.save(&self.state_path(name))?;
+            }
+            let result = exports::publish(&self.config.runtime_dir, name, &manifest.exports)
+                .and_then(|()| runtime.switch(&previous_units, units))
+                .and_then(|()| runtime.check_health(name, &manifest));
 
-        if let Err(err) = result {
-            let reason = err.to_string();
-            if st.pending.is_some() {
-                self.restore_job(name, st, &reason)?;
+            if let Err(err) = result {
+                let reason = err.to_string();
+                if st.pending.is_some() {
+                    self.restore_job(name, st, &reason)?;
+                    return Ok(UpdateOutcome::RolledBack { reason });
+                }
+                // A generation that never ran is not a rollback target.
+                gens.remove(generation)?;
+                match previous {
+                    Some(m) => exports::publish(&self.config.runtime_dir, name, &m.exports)?,
+                    None => exports::unpublish(&self.config.runtime_dir, name)?,
+                }
+                runtime
+                    .switch(units, &previous_units)
+                    .map_err(|e| Error::RollbackFailed {
+                        service: name.into(),
+                        source: Box::new(e),
+                    })?;
+                st.hold = Some(Hold {
+                    reason: reason.clone(),
+                    artifact: manifest.artifact,
+                });
+                st.last_error = Some(reason.clone());
                 return Ok(UpdateOutcome::RolledBack { reason });
             }
-            // A generation that never ran is not a rollback target.
-            gens.remove(generation)?;
-            match previous {
-                Some(m) => exports::publish(&self.config.runtime_dir, name, &m.exports)?,
-                None => exports::unpublish(&self.config.runtime_dir, name)?,
-            }
-            runtime
-                .switch(&units, &previous_units)
-                .map_err(|e| Error::RollbackFailed {
-                    service: name.into(),
-                    source: Box::new(e),
-                })?;
-            st.hold = Some(Hold {
-                reason: reason.clone(),
-                artifact: artifact.out,
-            });
-            st.last_error = Some(reason.clone());
-            return Ok(UpdateOutcome::RolledBack { reason });
         }
-
         st.pending = None;
-        st.changed = Some(Change::now(generation, by.clone()));
+        st.changed = Some(Change::now(generation, opts.by.clone()));
         st.generation = Some(generation);
         st.hold = None;
         st.disabled = None;
         st.degraded = false;
         st.last_error = None;
         // Persist the commit before pruning anything needed for recovery.
-        if runtime.recover_switches() {
+        if metadata_only || runtime.recover_switches() {
             st.save(&self.state_path(name))?;
         }
         gens.prune(svc.keep_generations, Some(generation))?;
@@ -1692,6 +1698,7 @@ mod tests {
         fail_switch: bool,
         fail_rollback: bool,
         recover: bool,
+        identical_jobs: bool,
     }
 
     impl Runtime for TestRuntime {
@@ -1701,6 +1708,10 @@ mod tests {
 
         fn read_units(&self, name: &str, artifact: &Path) -> Result<Units> {
             Ok(Units::from([(name.into(), artifact.to_owned())]))
+        }
+
+        fn same_units(&self, old: &Units, new: &Units) -> Result<bool> {
+            Ok(self.identical_jobs || old == new)
         }
 
         fn switch(&self, old: &Units, new: &Units) -> Result<()> {
@@ -1767,6 +1778,141 @@ mod tests {
             },
         );
         mgr.update("web", UpdateOpts::default())
+    }
+
+    #[test]
+    fn metadata_update_commits_provenance_and_roots_without_runtime_effects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mgr = manager(tmp.path());
+        let runtime = TestRuntime {
+            identical_jobs: true,
+            ..Default::default()
+        };
+        mgr.runtime = Some(Box::new(runtime.clone()));
+        let exports = serde_json::json!({"requires":{"db":{}}});
+        for rev in ["old", "new"] {
+            let dir = mgr.config.cache_dir.join(rev);
+            fs::create_dir_all(&dir).unwrap();
+            write_json_atomic(&dir.join("exports.json"), &exports).unwrap();
+            write_json_atomic(
+                &dir.join("meta.json"),
+                &serde_json::json!({
+                    "flake_url": format!("github:me/web/{rev}"),
+                    "flake_rev": rev,
+                    "settings_hash": rev
+                }),
+            )
+            .unwrap();
+        }
+        let svc = |rev: &str| ServiceConfig {
+            prebuilt: Some(mgr.config.cache_dir.join(rev)),
+            keep_generations: 1,
+            ..Default::default()
+        };
+        mgr.deploy("web", &svc("old"), UpdateOpts::default())
+            .unwrap();
+        // Any accidental provisioning of the second generation will fail.
+        fs::create_dir_all(&mgr.config.providers_dir).unwrap();
+        write_json_atomic(
+            &mgr.config.providers_dir.join("db.json"),
+            &serde_json::json!({"contract":"db/v1","provision":"/no/such/provider"}),
+        )
+        .unwrap();
+        let by = By::Unit {
+            unit: "scheduled".into(),
+        };
+        let opts = UpdateOpts {
+            by: by.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            mgr.deploy("web", &svc("new"), opts).unwrap(),
+            UpdateOutcome::Updated { generation: 2 }
+        );
+        assert_eq!(
+            *runtime.calls.lock().unwrap(),
+            ["switch none -> old", "health old"]
+        );
+        let st = State::load(&mgr.state_path("web")).unwrap();
+        assert_eq!(st.changed.as_ref().unwrap().by, by);
+        assert_eq!(st.generation, Some(2));
+        assert!(st.pending.is_none());
+        let current = mgr.current("web", &st).unwrap().unwrap();
+        assert_eq!(current.flake_url, "github:me/web/new");
+        assert_eq!(current.flake_rev, "new");
+        assert_eq!(current.settings_hash, "new");
+        assert_eq!(current.artifact, mgr.config.cache_dir.join("new"));
+        assert_eq!(current.driver, current.artifact);
+        assert_eq!(current.units["web"], current.artifact);
+        let gens = Generations::new(&mgr.config.gcroot_dir, "web");
+        assert_eq!(gens.list().unwrap(), [2]);
+        assert_eq!(
+            fs::read_link(mgr.config.gcroot_dir.join("web/gen-2/root-0")).unwrap(),
+            current.artifact
+        );
+        assert_eq!(
+            mgr.update("web", UpdateOpts::default()).unwrap(),
+            UpdateOutcome::UpToDate
+        );
+        assert!(mgr
+            .update(
+                "web",
+                UpdateOpts {
+                    force: true,
+                    ..Default::default()
+                }
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn changed_payload_force_and_offline_recovery_still_activate() {
+        for case in ["units", "exports", "state", "force", "degraded"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut mgr = manager(tmp.path());
+            let runtime = TestRuntime {
+                identical_jobs: case != "units",
+                ..Default::default()
+            };
+            mgr.runtime = Some(Box::new(runtime.clone()));
+            update(&mut mgr, "old").unwrap();
+            let new = mgr.config.cache_dir.join("new");
+            fs::create_dir_all(&new).unwrap();
+            let revision = if case == "exports" { "new" } else { "old" };
+            write_json_atomic(
+                &new.join("exports.json"),
+                &serde_json::json!({"revision":revision}),
+            )
+            .unwrap();
+            if case == "state" {
+                write_json_atomic(&new.join("state.json"), &StateInfo::default()).unwrap();
+            }
+            if case == "degraded" {
+                let path = mgr.state_path("web");
+                let mut st = State::load(&path).unwrap();
+                st.degraded = true;
+                st.save(&path).unwrap();
+            }
+            mgr.config.services.get_mut("web").unwrap().prebuilt = Some(new);
+            mgr.update(
+                "web",
+                UpdateOpts {
+                    force: case == "force",
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                *runtime.calls.lock().unwrap(),
+                [
+                    "switch none -> old",
+                    "health old",
+                    "switch old -> new",
+                    "health new"
+                ],
+                "{case}"
+            );
+        }
     }
 
     #[test]

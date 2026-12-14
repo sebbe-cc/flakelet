@@ -119,6 +119,22 @@ def exercise(fixtures):
     print("Interrupted activation recovered the committed job")
     command("remove", name)
     gone()
+    activate("one")
+    check("one", 1)
+    original_pid = re.search(r"\tpid = (\d+)", show()).group(1)
+    published = Path(export).stat()
+    activate("metadata")
+    check("one", 2)
+    manifest = json.loads(root("/bin/cat", str(directory / "roots" / name / "gen-2/manifest.json")))
+    assert manifest["flake_rev"] == "docs-only"
+    assert re.search(r"\tpid = (\d+)", show()).group(1) == original_pid
+    assert Path(export).stat().st_ino == published.st_ino
+    # A different probe on the exact same plist must still gate activation.
+    assert "health probe failed" in activate("changedProbe", ok=False)
+    check("one", 2, held=True)
+    print("Metadata preserved PID and exports, changed probe triggered rollback")
+    command("remove", name)
+    gone()
     assert not Path(export).exists()
     assert not (directory / "state" / name).exists()
     assert not (directory / "roots" / name).exists()
