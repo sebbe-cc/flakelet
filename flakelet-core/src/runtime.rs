@@ -30,6 +30,12 @@ pub(crate) trait Runtime: Send + Sync {
     /// Validate the artifact and reject conflicts with host-managed jobs.
     fn read_units(&self, name: &str, artifact: &Path) -> Result<Units>;
 
+    /// systemd records the resolved unit and generator paths. Runtimes that
+    /// store artifact roots instead must compare the runnable contents.
+    fn same_units(&self, old: &Units, new: &Units) -> Result<bool> {
+        Ok(old == new)
+    }
+
     /// Names in the manifest must be unique across Flakelet services.
     fn check_conflicts(&self, name: &str, units: &Units, owner: &str, other: &Units) -> Result<()> {
         if let Some(unit) = units.keys().find(|u| other.contains_key(*u)) {

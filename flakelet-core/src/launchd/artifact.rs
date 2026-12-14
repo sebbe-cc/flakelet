@@ -12,6 +12,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+#[derive(PartialEq)]
 pub(super) struct Artifact {
     pub plist: Vec<u8>,
     health: Option<Health>,
@@ -19,7 +20,7 @@ pub(super) struct Artifact {
     gid: u32,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Health {
     argv: [String; 1],

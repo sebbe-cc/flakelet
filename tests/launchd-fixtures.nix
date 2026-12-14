@@ -64,6 +64,16 @@ let
 in
 pkgs.linkFarm "launchd-fixtures" {
   inherit config one;
+  metadata = pkgs.runCommand "job-new-revision" { } ''
+    mkdir "$out"
+    ln -s ${one}/{units,state.json,exports.json,health.json} "$out/"
+    ${pkgs.jq}/bin/jq '.flake_rev = "docs-only"' ${one}/meta.json > "$out/meta.json"
+  '';
+  changedProbe = pkgs.runCommand "job-changed-probe" { } ''
+    mkdir "$out"
+    ln -s ${one}/{units,state.json,exports.json,meta.json} "$out/"
+    ${pkgs.jq}/bin/jq '.argv = ["/usr/bin/false"]' ${one}/health.json > "$out/health.json"
+  '';
   two = build "two";
   three = build "three";
   crash = build "crash";

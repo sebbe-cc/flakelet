@@ -8,6 +8,18 @@ same information with examples.
 
 ## Deploying
 
+A new revision can create a **metadata-only generation**. Flakelet records
+the new provenance and GC roots without provisioning, publishing exports,
+switching jobs or running probes when the runtime payload, exports and state
+declaration are unchanged. The log says `recording metadata-only generation`.
+The generation counts toward retention and can be rolled back.
+
+On Linux this compares resolved unit and generator paths, including health
+units. On macOS it compares the plist and probe, and checks that the expected
+job is running with the same installed plist. Changed payloads, imports and
+forced updates use normal activation. Use `update --force` when you need to
+reapply an unchanged service.
+
 | command | does |
 | ------- | ---- |
 | `update [<name>…] [--force] [--no-wait] [--offline-fallback] [--no-refresh] [--flake <ref>] [--by-file <file>]` | resolve, evaluate, build, activate. No names = all entries plus `reconcile`. `--force` retries a [held](files.md#statejson) entry. `--no-wait` fails instead of waiting for another flakelet process. `--offline-fallback`: see exit status. `--no-refresh` uses cached flake metadata. `--flake` deploys one entry from another ref once; the next plain update reverts. `--by-file` records an orchestrator as the cause ([`changed.by`](files.md#statejson)). |

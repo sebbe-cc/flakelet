@@ -48,8 +48,12 @@ let
   # A prebuilt service artifact, as CI would produce it: no runtime evaluation.
   prebuiltArtifact =
     name:
+    {
+      flakeRev ? "",
+      description ? "prebuilt flakelet service ${name}",
+    }:
     buildArtifact pkgs {
-      inherit name;
+      inherit name flakeRev;
       module =
         { ... }:
         {
@@ -61,7 +65,7 @@ let
             in
             {
               services.${name} = {
-                description = "prebuilt flakelet service ${name}";
+                inherit description;
                 wantedBy = [ "multi-user.target" ];
                 serviceConfig.ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
               };
@@ -86,8 +90,9 @@ let
             };
         };
     };
-  cliArtifact = prebuiltArtifact "cli";
-  cliArtifact2 = (prebuiltArtifact "cli").overrideAttrs { name = "flakelet-cli2"; };
+  cliArtifact = prebuiltArtifact "cli" { };
+  cliMetadata = prebuiltArtifact "cli" { flakeRev = "docs-only"; };
+  cliArtifact2 = prebuiltArtifact "cli" { description = "changed cli unit"; };
   brokenArtifact = pkgs.linkFarm "flakelet-cli-broken" {
     "units/cli.service" = pkgs.writeText "cli.service" ''
       [Service]
@@ -116,7 +121,7 @@ in
             offsets = [ (-1) ];
           };
         };
-        services.static.prebuilt = prebuiltArtifact "static";
+        services.static.prebuilt = prebuiltArtifact "static" { };
       };
 
       nix.settings = {
@@ -140,6 +145,7 @@ in
           pkgs.bash
           pkgs.coreutils
           cliArtifact
+          cliMetadata
           cliArtifact2
           brokenArtifact
         ];
@@ -192,13 +198,19 @@ in
     machine.succeed("systemctl is-active cli.service")
     machine.succeed("test \"$(ls /nix/var/nix/gcroots/flakelet/cli)\" = gen-1")
     assert "held" in machine.fail("flakelet activate cli ${brokenArtifact}")
-    # restartIfChanged=false: a running agent instance survives the switch,
-    # everything else of the entry is restarted.
+    # A new revision with identical service, socket and generator paths
+    # records its own manifest while both processes keep running.
     machine.succeed("${pkgs.socat}/bin/socat -u /dev/null UNIX-CONNECT:/run/cli-echo/1.sock")
     machine.wait_until_succeeds("systemctl is-active cli-echo@1.service", timeout=30)
     pid = machine.succeed("systemctl show -P MainPID cli-echo@1.service").strip()
     main = machine.succeed("systemctl show -P MainPID cli.service").strip()
-    machine.succeed("flakelet activate cli ${cliArtifact2} | grep -q 'generation 2'")
+    machine.succeed("flakelet activate cli ${cliMetadata} | grep -q 'generation 2'")
+    machine.succeed("grep -q docs-only /nix/var/nix/gcroots/flakelet/cli/gen-2/manifest.json")
+    assert pid == machine.succeed("systemctl show -P MainPID cli-echo@1.service").strip()
+    assert main == machine.succeed("systemctl show -P MainPID cli.service").strip()
+    # A changed unit still restarts the main service. The running agent
+    # instance has restartIfChanged=false and survives the switch.
+    machine.succeed("flakelet activate cli ${cliArtifact2} | grep -q 'generation 3'")
     assert pid == machine.succeed("systemctl show -P MainPID cli-echo@1.service").strip()
     assert main != machine.succeed("systemctl show -P MainPID cli.service").strip()
     # The kept socket must still listen once its service exits.
@@ -213,16 +225,20 @@ in
     )
     machine.fail("${pkgs.socat}/bin/socat -u /dev/null UNIX-CONNECT:/run/cli-echo/3.sock")
     machine.succeed("systemctl start cli-echo@3.service")
-    machine.succeed("flakelet activate cli ${cliArtifact} | grep -q 'generation 3'")
+    machine.succeed("flakelet activate cli ${cliArtifact} | grep -q 'generation 4'")
     machine.succeed("${pkgs.socat}/bin/socat -u /dev/null UNIX-CONNECT:/run/cli-echo/3.sock")
-    machine.succeed("flakelet rollback cli | grep -q 'generation 2'")
+    machine.succeed("flakelet rollback cli | grep -q 'generation 3'")
     by = machine.succeed("flakelet status --json cli | ${pkgs.jq}/bin/jq -c '.[0].changed'")
-    assert '"generation":2' in by and '"kind":"rollback","from":3' in by, by
+    assert '"generation":3' in by and '"kind":"rollback","from":4' in by, by
     machine.succeed("systemctl is-active cli-echo@3.socket")
     machine.succeed("systemctl is-active cli.service")
     # lock pins what is deployed, not what upstream resolves to.
     machine.succeed("flakelet lock cli | grep -q 'prebuilt:cli'")
     machine.succeed("flakelet unlock cli")
+    # A forced update still performs activation even with the same payload.
+    main = machine.succeed("systemctl show -P MainPID cli.service").strip()
+    machine.succeed("flakelet update cli --force")
+    assert main != machine.succeed("systemctl show -P MainPID cli.service").strip()
 
     # A stale failure of an on-demand unit must not fail the next deploy.
     machine.succeed("touch /tmp/failjob")
