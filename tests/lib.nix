@@ -14,7 +14,9 @@ let
     name = "web";
   };
 
-  # Option values as impl sees them, for the given declarations and settings.
+  # Option values as the module sees them, for the given declarations and
+  # settings. Written with the adisbladis/adios spellings (impl, defaultFunc,
+  # types.option, types.str), which existing services rely on.
   evalOptions =
     options: settings:
     (flakeletLib.evalModule (_: {
@@ -36,7 +38,7 @@ let
       default = 8080;
     };
     token = {
-      type = flakeletLib.types.option flakeletLib.types.string;
+      type = flakeletLib.types.option flakeletLib.types.str;
     };
     dir = {
       type = flakeletLib.types.string;
@@ -45,13 +47,18 @@ let
   } { greeting = "hi"; };
 
   evaluated = flakeletLib.evalModule (
-    { types, ... }:
+    { types, promise, ... }:
     {
       options.port = {
         type = types.number;
         default = 9000;
       };
-      impl =
+      options.dir = {
+        type = types.string;
+        default = promise ({ inputs }: "/var/lib/${inputs.flakelet.name}");
+      };
+      options.token.type = types.nullOr types.string;
+      result = promise (
         { options, inputs }:
         let
           inherit (inputs.nixpkgs) pkgs;
@@ -61,7 +68,10 @@ let
           services.${name}.serviceConfig.ExecStart =
             "${pkgs.coreutils}/bin/true --port ${toString options.port}";
           exports.ports.http.port = options.port;
-        };
+          # Options must stay plain data that a service can serialize.
+          exports.options = options;
+        }
+      );
     }
   ) { settings = { }; };
 
@@ -192,7 +202,18 @@ assert fails (evalOptions {
   p.type = flakeletLib.types.number;
 } { });
 assert evaluated.exports.ports.http.port == 9000;
+assert
+  evaluated.exports.options == {
+    port = 9000;
+    dir = "/var/lib/web";
+    token = null;
+  };
 assert lib.attrNames evaluated.units == [ "web.service" ];
+# A result that needs no arguments is a plain attrset.
+assert
+  (flakeletLib.evalModule (_: {
+    result.services.web.serviceConfig.ExecStart = "/bin/true";
+  }) { settings = { }; }) ? units."web.service";
 assert fails (flakeletLib.evalModule { options = { }; } { settings = { }; });
 # Unknown settings are rejected even when impl never reads options.
 assert fails (

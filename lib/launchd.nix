@@ -13,15 +13,18 @@ args:
 let
   inherit (pkgs) lib;
   label = "cc.sebbe.flakelet.${name}";
-  account = t.typedef "account name" (
-    v: builtins.isString v && builtins.match "[A-Za-z_][A-Za-z0-9._-]*" v != null
-  );
-  absolute = t.typedef "absolute path" (
-    v: builtins.isString v && builtins.match "/[^[:cntrl:]]+" v != null
-  );
-  text = t.typedef "plist string" (
-    v: builtins.isString v && builtins.match "[^[:cntrl:]]*" v != null
-  );
+  account = t.new {
+    name = "account name";
+    verify = v: builtins.isString v && builtins.match "[A-Za-z_][A-Za-z0-9._-]*" v != null;
+  };
+  absolute = t.new {
+    name = "absolute path";
+    verify = v: builtins.isString v && builtins.match "/[^[:cntrl:]]+" v != null;
+  };
+  text = t.new {
+    name = "plist string";
+    verify = v: builtins.isString v && builtins.match "[^[:cntrl:]]*" v != null;
+  };
   jobType =
     (t.struct "launchd" {
       ProgramArguments = t.listOf text;
@@ -42,7 +45,21 @@ let
       exports = t.optionalAttr (t.attrsOf jsonValue);
     }).override
       { unknown = false; };
-  service = check moduleType args;
+  # shortcut: lladios' struct check dereferences an absent required member
+  # when the struct also has optional ones, so presence is checked here
+  # first. Drop this once the struct check reports it.
+  absent = v: lib.filter (k: lib.isAttrs v && !(v ? ${k}));
+  missing =
+    absent args [ "launchd" ]
+    ++ absent (args.launchd or null) [
+      "ProgramArguments"
+      "UserName"
+    ];
+  service =
+    if missing != [ ] then
+      fail "the Darwin service is missing ${lib.concatStringsSep ", " missing}"
+    else
+      check moduleType args;
   job = service.launchd;
   # toPlist silently omits keys named _module at any nesting depth.
   envKey = key: key != "_module" && builtins.match "[A-Za-z_][A-Za-z0-9_]*" key != null;
@@ -54,15 +71,13 @@ else if
   builtins.stringLength name > 128 || builtins.match "[A-Za-z0-9][A-Za-z0-9_-]*" name == null
 then
   fail "invalid service name for a LaunchDaemon label"
-else if
-  job.ProgramArguments == [ ] || absolute.verify (builtins.head job.ProgramArguments) != null
-then
+else if job.ProgramArguments == [ ] || !absolute.verify (builtins.head job.ProgramArguments) then
   fail "launchd.ProgramArguments must start with an absolute executable path"
 else if !(job.RunAtLoad or false || job.KeepAlive or false) then
   fail "launchd requires RunAtLoad or KeepAlive"
 else if !lib.all envKey (lib.attrNames (job.EnvironmentVariables or { })) then
   fail "invalid launchd environment variable name"
-else if service ? healthCheck && absolute.verify "${service.healthCheck}" != null then
+else if service ? healthCheck && !absolute.verify "${service.healthCheck}" then
   fail "healthCheck must be an absolute executable path"
 else if service ? exports.state then
   fail "Darwin services do not support state transfer"

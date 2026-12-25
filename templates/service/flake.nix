@@ -3,7 +3,7 @@
 
   outputs = _: {
     flakelets.default =
-      { types, ... }:
+      { types, promise, ... }:
       {
         options.port = {
           type = types.number;
@@ -11,7 +11,7 @@
           description = "TCP port the HTTP server listens on.";
         };
 
-        impl =
+        result = promise (
           { options, inputs }:
           let
             inherit (inputs.nixpkgs) pkgs;
@@ -38,7 +38,8 @@
 
             # Published to /run/flakelet/exports/<name>.json on the host.
             exports.ports.http.port = options.port;
-          };
+          }
+        );
       };
   };
 }

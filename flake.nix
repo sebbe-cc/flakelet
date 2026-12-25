@@ -8,8 +8,9 @@
       url = "github:nix-darwin/nix-darwin/4b5cbe678066bd8b626d777441512c94a2c14c1e";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # llakala's fork, the one g3-code's modules use.
     adios = {
-      url = "github:adisbladis/adios";
+      url = "github:llakala/lladios";
       flake = false;
     };
   };

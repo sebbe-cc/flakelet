@@ -2,20 +2,20 @@
 
 For `aarch64-darwin`, a [service module](service-module.md) returns one
 system-wide LaunchDaemon. The host still selects `flakelets.<attr>` and
-supplies settings. A shared module can branch in `impl` on
+supplies settings. A shared module can branch in its result on
 `inputs.nixpkgs.pkgs.stdenv.hostPlatform.isDarwin`.
 
 Building an artifact leaves launchd untouched. Local activation uses the
 system domain and requires root. Flakelet never installs a login agent.
 
 ```nix
-impl = { inputs, ... }: {
+result = promise ({ inputs, ... }: {
   launchd = {
     ProgramArguments = [ "${inputs.nixpkgs.pkgs.coreutils}/bin/sleep" "600" ];
     UserName = "nobody";
     KeepAlive = true;
   };
-};
+});
 ```
 
 ## Job settings

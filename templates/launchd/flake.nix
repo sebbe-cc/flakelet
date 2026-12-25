@@ -3,13 +3,13 @@
 
   outputs = _: {
     flakelets.default =
-      { types, ... }:
+      { types, promise, ... }:
       {
         options.port = {
           type = types.int;
           default = 8000;
         };
-        impl =
+        result = promise (
           { options, inputs }:
           let
             inherit (inputs.nixpkgs) pkgs;
@@ -37,7 +37,8 @@
                 --retry-delay 1 http://127.0.0.1:${port}/ -o /dev/null
             '';
             exports.ports.http.port = options.port;
-          };
+          }
+        );
       };
   };
 }

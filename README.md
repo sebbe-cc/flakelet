@@ -32,16 +32,16 @@ services.flakelets = {
 In the service repository (`nix flake init -t github:Mic92/flakelet`):
 
 ```nix
-flakelets.default = { types, ... }: {
+flakelets.default = { types, promise, ... }: {
   options.port = { type = types.number; default = 8000; };
-  impl = { options, inputs }: let inherit (inputs.nixpkgs) pkgs; inherit (inputs.flakelet) name; in {
+  result = promise ({ options, inputs }: let inherit (inputs.nixpkgs) pkgs; inherit (inputs.flakelet) name; in {
     services.${name} = {
       wantedBy = [ "multi-user.target" ];
       serviceConfig.ExecStart = "${pkgs.web}/bin/serve --port ${toString options.port}";
       serviceConfig.DynamicUser = true;
       serviceConfig.StateDirectory = name;
     };
-  };
+  });
 };
 ```
 
@@ -66,7 +66,7 @@ Guides
 
 Reference
 
-- [Service module](docs/reference/service-module.md): everything `impl`
+- [Service module](docs/reference/service-module.md): everything the result
   may receive and return
 - [Host options](docs/reference/host-options.md): `services.flakelets.*`
 - [CLI](docs/reference/cli.md)

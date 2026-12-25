@@ -23,10 +23,10 @@ The moving parts are deliberately few:
    configuration file `/etc/flakelet/config.json` and generates the systemd
    units and timers that trigger updates.
 3. `flakelet.lib`, Nix code applied by the driver expression on the
-   machine. It type-checks settings and renders what `impl` returns into
+   machine. It type-checks settings and renders what the module returns into
    unit files and `state.json`.
 4. The service flakes themselves, each exporting an
-   [adios](https://github.com/adisbladis/adios) module from its own
+   [adios](https://github.com/llakala/lladios) module from its own
    repository.
 
 ## Service contract
@@ -35,7 +35,7 @@ The shape is documented in the
 [service module reference](reference/service-module.md). Here are the
 reasons behind it.
 
-A service is an [adios](https://github.com/adisbladis/adios) module and
+A service is an [adios](https://github.com/llakala/lladios) module and
 gets nixpkgs as an adios input from the host rather than from its own
 flake inputs. The host decides which nixpkgs a service is built against, so a host upgrade
 delivers security fixes to every service without their authors doing
@@ -56,7 +56,7 @@ being fixed by the flake, so the same flake can be instantiated several
 times on one machine, each instance with its own settings, state,
 generations, pin and timer.
 
-Settings are type-checked before `impl` runs and unknown keys in the
+Settings are type-checked before the result is computed and unknown keys in the
 returned unit tree are hard errors. Both exist for the same reason: a
 typo must fail the update loudly while the running generation stays
 active, instead of producing a unit without `ExecStart=` that only fails
@@ -452,7 +452,7 @@ exports above. `requires` is a claim a provider must act on: "I need a
 postgres database". It travels in the same exports file:
 
 ```nix
-impl = { options, inputs }: let inherit (inputs.flakelet) name contracts; in {
+result = promise ({ options, inputs }: let inherit (inputs.flakelet) name contracts; in {
   services.${name}.serviceConfig = {
     ExecStart = "${pkg}/bin/serve --db postgresql://${name}@/${name}?host=/run/postgresql";
     User = name;
@@ -461,7 +461,7 @@ impl = { options, inputs }: let inherit (inputs.flakelet) name contracts; in {
     http.web = contracts.http { host = options.domain; upstream = "unix:/run/${name}/web.sock"; };
     requires.postgres = { database = name; role = name; };
   };
-};
+});
 ```
 
 There is no feedback channel from provider to service: contracts are

@@ -100,7 +100,7 @@ in
 
     adios = lib.mkOption {
       type = lib.types.path;
-      description = "adios source used to load service modules.";
+      description = "adios (llakala/lladios) source used to load service modules.";
     };
 
     flakeletLib = lib.mkOption {

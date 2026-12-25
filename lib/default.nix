@@ -1,17 +1,17 @@
 # flakelet.lib, instantiated per service entry and consumed by the driver
-# expression. Service modules follow the adios module shape:
+# expression. Service modules follow the adios (lladios) module shape:
 #
-#   flakelets.default = { types, ... }: {
+#   flakelets.default = { types, promise, ... }: {
 #     options = {
 #       port = { type = types.number; default = 8000; description = "..."; };
 #     };
-#     impl = { options, inputs }: {
+#     result = promise ({ options, inputs }: {
 #       services.${inputs.flakelet.name} = {
 #         description = "My service";
 #         wantedBy = [ "multi-user.target" ];
 #         serviceConfig.ExecStart = "${inputs.nixpkgs.pkgs.myservice}/bin/serve";
 #       };
-#     };
+#     });
 #   };
 {
   pkgs,
@@ -20,9 +20,16 @@
 }:
 let
   lib = pkgs.lib;
-  adiosLib = import "${adios}/adios";
+  adiosLib = import adios;
   # The *Config sections stay freeform attrsets.
   t = adiosLib.types;
+  # Type names that modules written for adisbladis/adios still use.
+  moduleArgs = adiosLib // {
+    types = t // {
+      option = t.nullOr;
+      str = t.string;
+    };
+  };
 
   scalar = t.union [
     t.string
@@ -41,19 +48,23 @@ let
     t.string
   ];
   # Exports end up in builtins.toJSON; reject unserializable values early.
-  jsonValue = t.typedef' "jsonValue" (
+  jsonError =
     v:
     if v == null || lib.isString v || lib.isBool v || builtins.isInt v || builtins.isFloat v then
       null
     else if lib.isDerivation v then
       null
     else if lib.isList v then
-      lib.foldl' (acc: x: if acc != null then acc else jsonValue.verify x) null v
+      lib.foldl' (acc: x: if acc != null then acc else jsonError x) null v
     else if lib.isAttrs v then
-      lib.foldl' (acc: x: if acc != null then acc else jsonValue.verify x) null (lib.attrValues v)
+      lib.foldl' (acc: x: if acc != null then acc else jsonError x) null (lib.attrValues v)
     else
-      "in exports: value of type '${builtins.typeOf v}' is not JSON-serializable"
-  );
+      "in exports: value of type '${builtins.typeOf v}' is not JSON-serializable";
+  jsonValue = t.new {
+    name = "jsonValue";
+    verify = v: jsonError v == null;
+    explain = jsonError;
+  };
   configSection = t.attrsOf value;
 
   # NixOS-named dependency options -> [Unit] keys.
@@ -123,7 +134,7 @@ let
   check =
     type: v:
     let
-      err = type.verify v;
+      err = type.inspect v;
     in
     if err == null then v else fail "in module: ${err}";
 
@@ -238,7 +249,7 @@ let
     ];
 in
 rec {
-  types = t;
+  inherit (moduleArgs) types;
 
   # The service module becomes /<name> in an adios tree next to /nixpkgs
   # and /flakelet, which it gets as inputs unless it declares its own.
@@ -251,10 +262,27 @@ rec {
     let
       m =
         if lib.isFunction def then
-          def adiosLib
+          def moduleArgs
         else
-          fail "the module must be a function: { types, ... }: { options, impl }";
-      declared = m.options or { };
+          fail "the module must be a function: { types, promise, ... }: { options, result }";
+      # adisbladis/adios spellings (defaultFunc, impl) stay valid, so existing
+      # services load unchanged and without deprecation warnings.
+      legacyOption =
+        o:
+        if o ? options then
+          o // { options = lib.mapAttrs (_: legacyOption) o.options; }
+        else if o ? defaultFunc then
+          removeAttrs o [ "defaultFunc" ] // { default = adiosLib.promise o.defaultFunc; }
+        else
+          o;
+      declared = lib.mapAttrs (_: legacyOption) (m.options or { });
+      body =
+        if m ? impl then
+          m.impl
+        else if m.result.__adiosPromise or false then
+          m.result.resolve
+        else
+          _: m.result;
       unknown = lib.filter (k: !(declared ? ${k})) (lib.attrNames settings);
       # adios leaves these unset, a service wants an error naming the key.
       missing = lib.filter (
@@ -262,55 +290,57 @@ rec {
         let
           o = declared.${k};
         in
-        !(settings ? ${k} || o ? default || o ? defaultFunc || o ? options || o.type.verify null == null)
+        !(settings ? ${k} || o ? default || o ? options || o.type.verify null)
       ) (lib.attrNames declared);
       nullDefaults = lib.mapAttrs (_: _: null) (
-        lib.filterAttrs (
-          k: o: !(settings ? ${k} || o ? default || o ? defaultFunc || o ? options)
-        ) declared
+        lib.filterAttrs (k: o: !(settings ? ${k} || o ? default || o ? options)) declared
       );
-      tree = adiosLib {
-        name = "flakelet";
+      # Settings become the option defaults, so adios checks them like any
+      # other value.
+      withSettings =
+        options: values:
+        options
+        // lib.mapAttrs (
+          k: v:
+          let
+            o = options.${k};
+          in
+          if o ? options then o // { options = withSettings o.options v; } else o // { default = v; }
+        ) values;
+      given = type: default: { inherit type default; };
+      tree = adiosLib.eval {
         modules = {
           nixpkgs.options = {
-            pkgs.type = t.attrs;
-            lib.type = t.attrs;
+            pkgs = given t.attrs pkgs;
+            lib = given t.attrs lib;
           };
           flakelet.options = {
-            name.type = t.string;
-            contracts.type = t.attrs;
-            storePath.type = t.function;
-            extraModules.type = t.listOf t.attrs;
+            name = given t.string name;
+            contracts = given t.attrs contracts;
+            storePath = given t.function storePath;
+            extraModules = given (t.listOf t.attrs) extraModules;
           };
-          ${name} = m // {
-            inputs = {
-              nixpkgs.path = "/nixpkgs";
-              flakelet.path = "/flakelet";
-            }
-            // (m.inputs or { });
-          };
+          # Flakelet calls the result itself. An adios module with a result
+          # gets callable options, which a service cannot serialize.
+          ${name} =
+            removeAttrs m [
+              "impl"
+              "result"
+            ]
+            // {
+              options = withSettings declared (nullDefaults // settings);
+              inputs = {
+                nixpkgs.from = { parent }: parent.nixpkgs;
+                flakelet.from = { parent }: parent.flakelet;
+              }
+              // (m.inputs or { });
+            };
         };
       };
-      applied = tree {
-        options = {
-          "/nixpkgs" = {
-            inherit pkgs lib;
-          };
-          "/flakelet" = {
-            inherit
-              name
-              contracts
-              storePath
-              extraModules
-              ;
-          };
-          "/${name}" = nullDefaults // settings;
-        };
-      };
-      svc = applied.modules.${name};
+      svc = tree.modules.${name};
     in
-    if !(m ? impl) then
-      fail "the module has no impl"
+    if !(m ? result || m ? impl) then
+      fail "the module has no result"
     else if unknown != [ ] then
       fail "unknown setting(s) ${lib.concatStringsSep ", " unknown}; the module declares ${
         if declared == { } then "none" else lib.concatStringsSep ", " (lib.attrNames declared)
@@ -318,8 +348,16 @@ rec {
     else if missing != [ ] then
       fail "missing required setting(s) ${lib.concatStringsSep ", " missing}"
     else
-      # impl may never touch options, the settings must still be checked.
-      builtins.deepSeq svc.args.options (render (svc { }));
+      # The result may never touch options, the settings must still be checked.
+      builtins.deepSeq svc.options (
+        render (
+          body (
+            builtins.intersectAttrs (builtins.functionArgs body) {
+              inherit (svc) options inputs results;
+            }
+          )
+        )
+      );
 
   # The target, including in an off-machine build, selects the service contract.
   render =
@@ -507,7 +545,7 @@ rec {
           extra = t.attrsOf t.string;
         }).override
           { unknown = false; };
-      err = type.verify v;
+      err = type.inspect v;
     in
     if err == null then v else fail "in contracts.http: ${err}";
 

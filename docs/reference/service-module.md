@@ -5,11 +5,11 @@ For a walk-through see [Writing a service](../guides/writing-a-service.md).
 ## Flake output
 
 ```
-flakelets.<attr> = { types, ... }: { options = { … }; impl = { options, inputs }: { … }; }
+flakelets.<attr> = { types, promise, ... }: { options = { … }; result = promise ({ options, inputs }: { … }); }
 ```
 
-An [adios](https://github.com/adisbladis/adios) module. The outer function
-receives adios itself (`types`, `lib`). The host selects `<attr>` with
+An [adios](https://github.com/llakala/lladios) module. The outer function
+receives adios itself (`types`, `promise`, `lib`, …). The host selects `<attr>` with
 `output` (default `flakelets.default`); the value may also be an attrset
 of such functions. flakelet loads it into a module tree next to
 `/nixpkgs` and `/flakelet` and declares both as its `inputs` unless the
@@ -17,15 +17,21 @@ module declares `inputs` itself.
 
 ### `options`
 
-Attrset of `{ type; default ? ; defaultFunc ? ; description ? ; example ? ; }`
+Attrset of `{ type; default ? ; description ? ; example ? ; }`
 with `types.*` from adios (`string`, `int`, `number`, `bool`, `listOf`,
-`attrsOf`, `option` (nullable), `struct`, `enum`, …). `defaultFunc =
-{ options, inputs }: …` computes a default from other options or inputs.
-Host `settings` are checked against the declarations before `impl` is
-called: unknown keys, type mismatches and missing options without a
+`attrsOf`, `nullOr`, `struct`, `enum`, …). `default = promise
+({ options, inputs }: …)` computes a default from other options or inputs.
+Host `settings` are checked against the declarations before the result is
+computed: unknown keys, type mismatches and missing options without a
 default abort the update.
 
-### `impl { options, inputs }`
+### `result`
+
+`promise ({ options, inputs }: …)`, or a plain attrset when it needs neither.
+
+Modules written for adisbladis/adios load unchanged: `impl = { options,
+inputs }: …`, `defaultFunc`, `types.option` and `types.str` mean `result =
+promise (…)`, `default = promise (…)`, `types.nullOr` and `types.string`.
 
 | arg                            | value                                                                 |
 | ------------------------------ | --------------------------------------------------------------------- |
@@ -36,7 +42,7 @@ default abort the update.
 | `inputs.flakelet.storePath`    | `string -> string`: add string context to a `/nix/store/…` path from settings so the build depends on it |
 | `inputs.flakelet.extraModules` | list from `services.flakelets.extraModules`, imported                 |
 
-## `impl` return value
+## Result value
 
 The target package set selects the format. For Apple silicon, see
 [LaunchDaemon artifacts](launchd.md). The following options describe Linux.

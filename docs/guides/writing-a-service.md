@@ -6,7 +6,7 @@ Start from the template:
 $ nix flake init -t github:Mic92/flakelet
 ```
 
-A service flake exports an [adios](https://github.com/adisbladis/adios)
+A service flake exports an [adios](https://github.com/llakala/lladios)
 module under `flakelets.<attr>`. It does not need a nixpkgs flake input:
 the host hands in `pkgs` and the entry `name` as adios inputs. Other
 flake inputs of the service flake work as usual.
@@ -14,14 +14,14 @@ flake inputs of the service flake work as usual.
 ```nix
 {
   outputs = _: {
-    flakelets.default = { types, ... }: {
+    flakelets.default = { types, promise, ... }: {
       options.port = {
         type = types.number;
         default = 8000;
         description = "TCP port the HTTP server listens on.";
       };
 
-      impl = { options, inputs }: let
+      result = promise ({ options, inputs }: let
         inherit (inputs.nixpkgs) pkgs;
         inherit (inputs.flakelet) name;
       in {
@@ -34,21 +34,21 @@ flake inputs of the service flake work as usual.
             StateDirectory = name;
           };
         };
-      };
+      });
     };
   };
 }
 ```
 
 `options` declares what the host may pass as `settings`. flakelet checks
-the settings against it before `impl` runs. Unknown keys, wrong types and
+the settings against it before the result is computed. Unknown keys, wrong types and
 missing required options fail the update and name the offending key. A
 default may depend on other values:
-`defaultFunc = { inputs, ... }: "/var/lib/${inputs.flakelet.name}"`.
+`default = promise ({ inputs }: "/var/lib/${inputs.flakelet.name}")`.
 
-`impl` receives the checked `options` and two inputs: `inputs.nixpkgs`
+The `result` promise receives the checked `options` and two inputs: `inputs.nixpkgs`
 (`pkgs`, `lib`) and `inputs.flakelet` (`name`, `contracts`, `storePath`,
-[…](../reference/service-module.md#impl--options-inputs-)). Derive unit
+[…](../reference/service-module.md#result)). Derive unit
 names and directories from `name` so the host can run the same flake
 twice under different names. The examples below assume the `let inherit
 …` from above.
@@ -72,7 +72,7 @@ The attribute equal to `name` becomes `<name>.service`. Every other
 attribute `foo` becomes `<name>-foo.<type>`. So a worker and a timer:
 
 ```nix
-impl = { options, inputs }: … {
+result = promise ({ options, inputs }: … {
   services.${name} = { … };
   services.worker = {
     serviceConfig.ExecStart = "${pkgs.myservice}/bin/worker";
@@ -86,7 +86,7 @@ impl = { options, inputs }: … {
     serviceConfig.Type = "oneshot";
     serviceConfig.ExecStart = "${pkgs.myservice}/bin/gc";
   };
-};
+});
 ```
 
 renders `web.service`, `web-worker.service`, `web-gc.timer` and
@@ -101,7 +101,7 @@ the first connection and a timer's job runs on schedule, not at deploy
 time ([exact rules](../reference/service-module.md#activation-semantics)).
 
 ```nix
-impl = { options, inputs }: … {
+result = promise ({ options, inputs }: … {
   # no wantedBy: started by the socket
   services.${name}.serviceConfig = {
     ExecStart = "${pkgs.myservice}/bin/serve";
@@ -111,7 +111,7 @@ impl = { options, inputs }: … {
     socketConfig.ListenStream = options.port;
     wantedBy = [ "sockets.target" ];
   };
-};
+});
 ```
 
 
@@ -168,14 +168,14 @@ For an end-to-end probe, return `healthCheck`. flakelet runs it as
 rolls back:
 
 ```nix
-impl = { options, inputs }: … {
+result = promise ({ options, inputs }: … {
   services.${name} = { … };
 
   healthCheck = pkgs.writeShellScript "${name}-health" ''
     exec ${pkgs.curl}/bin/curl -sf --retry 5 --retry-connrefused --retry-delay 2 \
       http://127.0.0.1:${toString options.port}/ -o /dev/null
   '';
-};
+});
 ```
 
 `healthCheck` expands to a oneshot that runs as the main unit's user with
@@ -211,7 +211,7 @@ run as the main unit's user with its `StateDirectory=`. The other units
 are stopped while they run:
 
 ```nix
-impl = { options, inputs }: … {
+result = promise ({ options, inputs }: … {
   services.${name}.serviceConfig = {
     ExecStart = "${pkgs.myservice}/bin/serve --db /var/lib/${name}/db.sqlite";
     DynamicUser = true;
@@ -226,7 +226,7 @@ impl = { options, inputs }: … {
   restoreScript = pkgs.writeShellScript "${name}-restore" ''
     ${pkgs.myservice}/bin/reindex --db /var/lib/${name}/db.sqlite
   '';
-};
+});
 ```
 
 `dumpScript` and `restoreScript` generate a `<name>-dump.service` and
@@ -252,7 +252,7 @@ exports.state.extraFolders = [ "/srv/media" ];
 reverse-proxy route and a database:
 
 ```nix
-impl = { options, inputs }: let inherit (inputs.flakelet) name contracts; in {
+result = promise ({ options, inputs }: let inherit (inputs.flakelet) name contracts; in {
   services.${name}.serviceConfig = { … };
   exports = {
     http.web = contracts.http {
@@ -261,7 +261,7 @@ impl = { options, inputs }: let inherit (inputs.flakelet) name contracts; in {
     };
     requires.postgres = { database = name; role = name; };
   };
-};
+});
 ```
 
 Provider modules on the host act on these. The available shapes are in
@@ -274,12 +274,12 @@ a path and load it in the unit:
 
 ```nix
 options.tokenFile = { type = types.string; };
-impl = { options, inputs }: … {
+result = promise ({ options, inputs }: … {
   services.${name}.serviceConfig = {
     LoadCredential = "token:${options.tokenFile}";
     ExecStart = "… --token-file \${CREDENTIALS_DIRECTORY}/token";
   };
-};
+});
 ```
 
 On the host: `settings.tokenFile = config.sops.secrets.web-token.path;`.
@@ -291,8 +291,8 @@ flakelet gc-roots such paths per generation, so referencing them at
 runtime is fine. If the build itself must read the file, wrap it:
 
 ```nix
-impl = { options, inputs }: let inherit (inputs.flakelet) storePath; in {
+result = promise ({ options, inputs }: let inherit (inputs.flakelet) storePath; in {
   services.web.serviceConfig.ExecStart =
     "… --ca ${storePath options.caBundle}";
-};
+});
 ```
