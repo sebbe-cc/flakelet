@@ -47,7 +47,8 @@ promise (…)`, `default = promise (…)`, `types.nullOr` and `types.string`.
 The target package set selects the format. For Apple silicon, see
 [LaunchDaemon artifacts](launchd.md). The following options describe Linux.
 
-All keys optional. Unknown keys are errors. At least one unit must result.
+All keys optional. Unknown keys are errors. At least one unit, package or
+drop-in must result.
 
 | key             | type                                  |
 | --------------- | ------------------------------------- |
@@ -57,6 +58,8 @@ All keys optional. Unknown keys are errors. At least one unit must result.
 | `targets`       | attrsOf *unit*                        |
 | `paths`         | attrsOf *unit* + `pathConfig`         |
 | `generators`    | attrsOf string or derivation (executable), see [Generators](../guides/writing-a-service.md#generators) |
+| `packages`      | list of derivations, see [Host extensions](#host-extensions) |
+| `dropins`       | `{ tmpfiles ? ; polkit ? ; }`, each the text of one file |
 | `healthCheck`   | string or derivation (executable path) |
 | `dumpScript`    | string or derivation                  |
 | `restoreScript` | string or derivation                  |
@@ -103,6 +106,26 @@ those (rendered as repeated keys).
 `User=<name>` so systemd assigns the same uid. Each sugar is mutually
 exclusive with defining the corresponding `services.<key>` yourself.
 
+### Host extensions
+
+Linux only. They belong to the generation like units do: a switch, a
+rollback, `disable` and `remove` change them together with the units, and
+`flakelet boot` restores them after a reboot.
+
+| key                | linked to                              | effect |
+| ------------------ | -------------------------------------- | ------ |
+| `packages`         | `/run/flakelet/profiles/<name>`        | commands, man pages and completions of the packages, merged with those of all other services into `/run/flakelet/sw`, which the NixOS module puts on `PATH` |
+| `dropins.tmpfiles` | `/run/tmpfiles.d/<name>.conf`          | [tmpfiles.d](https://www.freedesktop.org/software/systemd/man/latest/tmpfiles.d.html) lines, created before any unit starts |
+| `dropins.polkit`   | `/run/polkit-1/rules.d/<name>.rules`   | polkit rules, read by polkitd in file name order together with the host's |
+
+Units keep naming store paths. `packages` is for people and other programs.
+When two services ship the same file, the service whose name sorts first
+provides it and flakelet logs the other. The host's own packages come
+before `/run/flakelet/sw` on `PATH`.
+
+Removing a tmpfiles drop-in does not delete what it created. flakelet
+refuses to replace a file in these directories that it did not link.
+
 ## Activation semantics
 
 - All units of the previous generation are stopped in one job, disabled
@@ -113,6 +136,9 @@ exclusive with defining the corresponding `services.<key>` yourself.
   enabled and started, including listed `instances`.
 - Units without one, and template instances not in `instances`, are left
   to socket/timer/dependency activation.
+- [Host extensions](#host-extensions) are linked with the units and
+  unlinked with them. Any change to them is a new generation and restarts
+  the units.
 - `generators.<g>` is linked to `/run/systemd/system-generators/<name>-<g>`
   and runs on the same `daemon-reload`. Every instance systemd then knows
   of a template with an `[Install]` section is started.
@@ -141,6 +167,8 @@ Written to `state.json` in the artifact, from `serviceConfig` only:
   meta.json      schema version, name, flake_url, rev, settings hash
   units/         rendered unit files
   generators/    optional, <name>-<g> executables
+  run/           optional, links below /run: tmpfiles.d/<name>.conf,
+                 polkit-1/rules.d/<name>.rules, flakelet/profiles/<name>
   exports.json   optional
   state.json     folders, owners, dump/restore unit names
 ```

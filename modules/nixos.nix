@@ -41,6 +41,9 @@ in
 {
   config = lib.mkIf cfg.enable {
     environment.systemPackages = [ cfg.package ];
+    # The packages of all services. Last, so a service cannot shadow a
+    # command of the host.
+    environment.profiles = lib.mkAfter [ "/run/flakelet/sw" ];
     environment.etc."flakelet/config.json".source = cfg.configFile;
 
     users.users.flakelet = {
@@ -55,6 +58,8 @@ in
     systemd.tmpfiles.rules = [
       "d /var/lib/flakelet 0750 root root -"
       "d /var/cache/flakelet 0750 flakelet flakelet -"
+      # polkitd only notices rules in directories that exist when it starts.
+      "d /run/polkit-1/rules.d 0755 root root -"
     ];
 
     systemd.targets.flakelet = {

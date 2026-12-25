@@ -284,6 +284,30 @@ result = promise ({ options, inputs }: … {
 
 On the host: `settings.tokenFile = config.sops.secrets.web-token.path;`.
 
+## Commands and host drop-ins
+
+A service can extend the host it runs on. `packages` puts commands on
+every user's `PATH`, with their man pages and completions. `dropins` adds
+files the OS reads from `/run`:
+
+```nix
+result = promise ({ options, inputs }: … {
+  services.${name}.serviceConfig = {
+    ExecStart = "${pkgs.myservice}/bin/serve";
+    User = "myservice";
+  };
+  packages = [ pkgs.myservice-cli ];
+  dropins.tmpfiles = "d /srv/${name} 0750 myservice myservice -";
+});
+```
+
+They switch, roll back and disappear with the units of the generation. A
+flake may also return only `packages` or `dropins` and no unit at all. The
+kinds are listed in the
+[reference](../reference/service-module.md#host-extensions). Keep store
+paths in `ExecStart=`: a unit that ran a command from `PATH` would change
+without a new generation.
+
 ## Store paths from the host
 
 A settings string like `/nix/store/…-cert.pem` carries no dependency.

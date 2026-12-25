@@ -90,6 +90,34 @@ let
             };
         };
     };
+  # A service without units that only extends the host.
+  toolsArtifact = toolsWith "tools-scratch";
+  toolsArtifact2 = toolsWith "tools-scratch2";
+  toolsWith =
+    scratch:
+    buildArtifact pkgs {
+      name = "tools";
+      module =
+        { promise, ... }:
+        {
+          result = promise (
+            { inputs }:
+            {
+              packages = [ inputs.nixpkgs.pkgs.hello ];
+              dropins.tmpfiles = "d /var/lib/${scratch} 0750 nobody nogroup -";
+              dropins.polkit = ''
+                polkit.addRule(function(action, subject) {
+                  if (action.id == "org.freedesktop.systemd1.manage-units" &&
+                      subject.user == "alice" &&
+                      action.lookup("unit") == "web-job.service") {
+                    return polkit.Result.YES;
+                  }
+                });
+              '';
+            }
+          );
+        };
+    };
   cliArtifact = prebuiltArtifact "cli" { };
   cliMetadata = prebuiltArtifact "cli" { flakeRev = "docs-only"; };
   cliArtifact2 = prebuiltArtifact "cli" { description = "changed cli unit"; };
@@ -124,6 +152,9 @@ in
         services.static.prebuilt = prebuiltArtifact "static" { };
       };
 
+      users.users.alice.isNormalUser = true;
+      security.polkit.enable = true;
+
       nix.settings = {
         experimental-features = [
           "nix-command"
@@ -144,6 +175,8 @@ in
           pkgs.stdenvNoCC
           pkgs.bash
           pkgs.coreutils
+          toolsArtifact
+          toolsArtifact2
           cliArtifact
           cliMetadata
           cliArtifact2
@@ -191,6 +224,26 @@ in
     machine.succeed("flakelet activate cli ${cliArtifact}")
     machine.succeed("systemctl is-active cli.service")
     machine.succeed("flakelet status --json | grep -q 'prebuilt:cli'")
+
+    # A service without units extends the host: its package is on PATH in a
+    # fresh login, its directory exists and its polkit rule is in force.
+    machine.fail("su - alice -c 'systemctl start web-job.service'")
+    machine.succeed("flakelet activate tools ${toolsArtifact}")
+    machine.succeed("su - alice -c hello | grep -q 'Hello, world'")
+    machine.succeed('test "$(stat -c %U:%a /var/lib/tools-scratch)" = nobody:750')
+    machine.wait_until_succeeds("su - alice -c 'systemctl start web-job.service'", timeout=30)
+    # Disabling takes all of it back, enabling restores it.
+    machine.succeed("flakelet disable tools")
+    machine.fail("su - alice -c hello")
+    machine.succeed("! test -e /run/tmpfiles.d/tools.conf && ! test -e /run/polkit-1/rules.d/tools.rules")
+    machine.succeed("flakelet enable tools")
+    machine.succeed("su - alice -c hello")
+    # A changed drop-in is a new generation, and rolls back like one.
+    machine.succeed("flakelet activate tools ${toolsArtifact2} | grep -q 'generation 2'")
+    machine.succeed("test -d /var/lib/tools-scratch2 && su - alice -c hello")
+    machine.succeed("su - alice -c 'systemctl start web-job.service'")
+    machine.succeed("flakelet rollback tools | grep -q 'generation 1'")
+    machine.succeed("grep -q 'tools-scratch ' /run/tmpfiles.d/tools.conf && su - alice -c hello")
 
     # A broken artifact is rolled back, leaves no generation behind and is
     # held instead of retried.
@@ -271,5 +324,8 @@ in
     machine.start()
     machine.wait_for_unit("web.service")
     machine.wait_for_unit("cli.service")
+    # /run is empty after a reboot, the relink restores what services added.
+    machine.succeed("su - alice -c hello")
+    machine.succeed("test -L /run/tmpfiles.d/tools.conf")
   '';
 }

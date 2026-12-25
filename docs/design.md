@@ -140,6 +140,29 @@ existed). It needs neither evaluation nor network access. `/etc/systemd/system` 
 NixOS activation and flakelet never touches it, so a `nixos-rebuild switch`
 and a flakelet update cannot fight over the same files.
 
+### Extending the host
+
+A service can put packages on `PATH` and drop files into `/run/tmpfiles.d`
+and `/run/polkit-1/rules.d`. Both are keyed in the generation's unit map by
+their path below `/run`, so they need no bookkeeping of their own: gc
+roots, conflicts between services, switch, rollback and the boot relink
+already work on that map. `/run` is also the right place for the same
+reason as for units. The OS reads it next to `/etc`, NixOS never writes
+there, and a host without flakelet carries none of it after a reboot.
+
+The set is an allow-list in `flakelet-core` and grows with real consumers.
+What a NixOS module can do beyond it stays out of reach on purpose: a
+module only means something inside the evaluation of the whole system, and
+applying one is a host deployment. Resources another host service owns are
+contracts.
+
+Packages are merged into one tree, `/run/flakelet/sw`, instead of one
+`PATH` entry per service, because the host's `PATH` is fixed when the
+system is built and a service deployed later must still be found. Units
+never run from that tree. A unit that named a stable path would change
+without its file changing, so flakelet could not tell when to restart it,
+and a crash restart would run something no health check had seen.
+
 ## Evaluation: a generated driver expression, evaluated purely
 
 flakelet does not evaluate service flakes directly. Instead it renders a

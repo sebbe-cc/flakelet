@@ -16,6 +16,9 @@ newest intact generation.
 | `/var/cache/flakelet/` | eval user | nix eval/fetch cache |
 | `/nix/var/nix/gcroots/flakelet/<name>/gen-<N>/` | update/activate | `manifest.json` + `root-*` symlinks: unit files, export drvs, settings store paths, driver, flake source and inputs |
 | `/run/systemd/system/<unit>` | activation, `boot` | symlinks into the current generation |
+| `/run/tmpfiles.d/<name>.conf`, `/run/polkit-1/rules.d/<name>.rules` | activation, `boot` | drop-ins of the current generation |
+| `/run/flakelet/profiles/<name>` | activation, `boot` | the packages of the current generation |
+| `/run/flakelet/sw` | activation, `boot`, `remove` | all profiles merged into one tree of symlinks, on `PATH` |
 | `/run/flakelet/exports/<name>.json` | activation, `boot`, `remove` | exports of the running generation |
 
 ## config.json
@@ -88,7 +91,9 @@ its units are unlinked, `boot` and `update` skip it, `rollback` and
 
 ```jsonc
 {
-  "units": { "grafana.service": "/nix/store/…/grafana.service" },
+  "units": { "grafana.service": "/nix/store/…/grafana.service",
+             // generators by name, drop-ins and the profile by their path below /run
+             "tmpfiles.d/grafana.conf": "/nix/store/…-grafana.conf" },
   "flake_url": "github:me/grafana-svc/<rev>?narHash=…",
   "flake_rev": "<rev>",
   "settings_hash": "sha256-…",

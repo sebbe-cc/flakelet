@@ -1,5 +1,5 @@
 # Assemble the self-describing service artifact (meta.json, state.json,
-# units/, generators/, exports.json) from an evaluated module. Used by
+# units/, generators/, run/, exports.json) from an evaluated module. Used by
 # lib.buildArtifact and by the on-machine driver expression.
 {
   pkgs,
@@ -51,6 +51,9 @@ pkgs.linkFarm "flakelet-${name}" (
   }
   // pkgs.lib.optionalAttrs (evaluated.generators != { }) {
     generators = pkgs.linkFarm "flakelet-${name}-generators" evaluated.generators;
+  }
+  // pkgs.lib.optionalAttrs (evaluated.run or { } != { }) {
+    run = pkgs.linkFarm "flakelet-${name}-run" evaluated.run;
   }
   // pkgs.lib.optionalAttrs (evaluated ? exports) {
     "exports.json" = json "exports.json" (resolveExports evaluated.exports);

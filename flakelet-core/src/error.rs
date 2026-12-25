@@ -74,7 +74,7 @@ pub enum Error {
     NoDerivation(String),
     #[error("nix build of {0} produced no output path")]
     NoBuildOutput(String),
-    #[error("module of '{0}' produced no units")]
+    #[error("module of '{0}' produced no units, packages or drop-ins")]
     NoUnits(String),
     #[error(
         "port {port}/{protocol} claimed by '{service}' is already claimed by service '{owner}'"
@@ -87,6 +87,8 @@ pub enum Error {
     },
     #[error("unit '{unit}' of '{service}' must be named '{service}.<type>' or '{service}-*.<type>' with type one of service, socket, target, timer, path")]
     InvalidUnitName { service: String, unit: String },
+    #[error("'{path}' of '{service}' must be '{service}', '{service}.*' or '{service}-*' in one of /run/flakelet/profiles, /run/polkit-1/rules.d, /run/tmpfiles.d")]
+    InvalidDropin { service: String, path: String },
     #[error("unit '{unit}' of '{service}' would shadow the host's unit at {path}")]
     HostUnitConflict {
         service: String,

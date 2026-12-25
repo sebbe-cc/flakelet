@@ -15,6 +15,14 @@ use std::process::Command;
 
 pub const RUNTIME_UNIT_DIR: &str = "/run/systemd/system";
 const GENERATOR_DIR: &str = "/run/systemd/system-generators";
+/// Drop-ins are linked below /run, where the OS reads them next to the
+/// host's own files in /etc and nothing survives a reboot without flakelet.
+const RUN_DIR: &str = "/run";
+const PROFILES: &str = "flakelet/profiles";
+const TMPFILES: &str = "tmpfiles.d";
+const DROPIN_DIRS: &[&str] = &[PROFILES, "polkit-1/rules.d", TMPFILES];
+/// The one tree of all service profiles; the host puts it on PATH.
+const PROFILE: &str = "/run/flakelet/sw";
 
 pub(crate) struct Systemd;
 
@@ -123,9 +131,6 @@ fn read_units(name: &str, artifact: &Path) -> Result<Units> {
         let target = fs::canonicalize(entry.path()).map_err(Error::io(context()))?;
         units.insert(entry.file_name().to_string_lossy().into_owned(), target);
     }
-    if units.is_empty() {
-        return Err(Error::NoUnits(name.into()));
-    }
     let host_dirs: Vec<PathBuf> = HOST_UNIT_DIRS.iter().map(PathBuf::from).collect();
     validate_units(name, &units, &host_dirs)?;
     // Generators travel with the units so switch and remove handle them.
@@ -142,7 +147,62 @@ fn read_units(name: &str, artifact: &Path) -> Result<Units> {
             .map_err(Error::io(format!("read {}", gen_dir.display())))?;
         units.insert(file, target);
     }
+    read_dropins(name, artifact, Path::new(RUN_DIR), &mut units)?;
+    if units.is_empty() {
+        return Err(Error::NoUnits(name.into()));
+    }
     Ok(units)
+}
+
+/// Drop-ins and the profile travel with the units too, keyed by their path
+/// below /run, so every switch, rollback and boot relink covers them.
+fn read_dropins(name: &str, artifact: &Path, run: &Path, units: &mut Units) -> Result<()> {
+    let root = artifact.join("run");
+    let mut files = Vec::new();
+    run_files(&root, "", &mut files);
+    for key in files {
+        let owned = key.rsplit_once('/').is_some_and(|(dir, file)| {
+            DROPIN_DIRS.contains(&dir)
+                && (file == name
+                    || file.starts_with(&format!("{name}."))
+                    || file.starts_with(&format!("{name}-")))
+        });
+        if !owned {
+            return Err(Error::InvalidDropin {
+                service: name.into(),
+                path: key,
+            });
+        }
+        // Flakelet only ever replaces its own links.
+        let link = run.join(&key);
+        if link
+            .symlink_metadata()
+            .is_ok_and(|m| !m.file_type().is_symlink())
+        {
+            return Err(Error::HostUnitConflict {
+                service: name.into(),
+                unit: key,
+                path: link,
+            });
+        }
+        let target = fs::canonicalize(root.join(&key))
+            .map_err(Error::io(format!("read {}", root.display())))?;
+        units.insert(key, target);
+    }
+    Ok(())
+}
+
+/// Files below `dir` as relative paths. Only real directories are
+/// descended, so a profile stays one entry.
+fn run_files(dir: &Path, prefix: &str, out: &mut Vec<String>) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let rel = format!("{prefix}{}", entry.file_name().to_string_lossy());
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            run_files(&entry.path(), &format!("{rel}/"), out);
+        } else {
+            out.push(rel);
+        }
+    }
 }
 
 /// Start the optional `<name>-health.service` probe, then check for failed
@@ -164,16 +224,36 @@ fn health_check_run(name: &str, units: &Units) -> Result<()> {
     Ok(())
 }
 
+fn is_dropin(unit: &str) -> bool {
+    unit.contains('/')
+}
+
 fn is_generator(unit: &str) -> bool {
     !unit.contains('.')
 }
 
-fn link_dir(unit: &str) -> &'static Path {
-    Path::new(if is_generator(unit) {
+/// Only unit files are known to systemd by name.
+fn is_unit(unit: &str) -> bool {
+    !is_dropin(unit) && !is_generator(unit)
+}
+
+fn link_path(unit: &str) -> PathBuf {
+    Path::new(if is_dropin(unit) {
+        RUN_DIR
+    } else if is_generator(unit) {
         GENERATOR_DIR
     } else {
         RUNTIME_UNIT_DIR
     })
+    .join(unit)
+}
+
+fn in_dir(unit: &str, dir: &str) -> bool {
+    unit.strip_prefix(dir).is_some_and(|f| f.starts_with('/'))
+}
+
+fn has_profile(units: &Units) -> bool {
+    units.keys().any(|u| in_dir(u, PROFILES))
 }
 
 /// `foo@.service` cannot be started or queried itself, only linked.
@@ -219,7 +299,18 @@ pub fn switch(old: &Units, new: &Units) -> Result<()> {
             keep.push(service);
         }
     }
+    // Drop-ins in both are replaced in place: a polkit rule or a command
+    // must not vanish for a moment while the service is switched.
+    keep.extend(
+        old.keys()
+            .filter(|u| is_dropin(u) && new.contains_key(*u))
+            .cloned(),
+    );
     remove_except(old, &keep)?;
+    // Otherwise load() rebuilds the tree once the new profile is linked.
+    if has_profile(old) && !has_profile(new) {
+        refresh_profile()?;
+    }
     start(new, true)
 }
 
@@ -273,7 +364,11 @@ fn stop_except(units: &Units, keep: &[String]) -> Result<()> {
 
 /// Stop, disable and unlink all units.
 pub fn remove(units: &Units) -> Result<()> {
-    remove_except(units, &[])
+    remove_except(units, &[])?;
+    if has_profile(units) {
+        refresh_profile()?;
+    }
+    Ok(())
 }
 
 fn remove_except(units: &Units, keep: &[String]) -> Result<()> {
@@ -300,7 +395,7 @@ fn remove_except(units: &Units, keep: &[String]) -> Result<()> {
         .map(|u| template_of(u).unwrap_or_else(|| u.clone()))
         .collect();
     for unit in units.keys().filter(|u| !kept_files.contains(u)) {
-        match fs::remove_file(link_dir(unit).join(unit)) {
+        match fs::remove_file(link_path(unit)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 return Err(Error::io(format!("unlink unit {unit}"))(e))
             }
@@ -328,7 +423,7 @@ pub fn start(units: &Units, block: bool) -> Result<()> {
     let mut installed = Vec::new();
     let mut generated = Vec::new();
     for (unit, path) in units {
-        if is_generator(unit) || !UnitFile::read(unit, path)?.install {
+        if !is_unit(unit) || !UnitFile::read(unit, path)?.install {
             continue;
         }
         if !is_template(unit) {
@@ -374,7 +469,98 @@ pub fn load(units: &Units) -> Result<()> {
     for (unit, path) in units {
         link(unit, path)?;
     }
+    // Directories a unit expects must exist before it starts.
+    let tmpfiles: Vec<String> = units
+        .keys()
+        .filter(|u| in_dir(u, TMPFILES))
+        .map(|u| link_path(u).display().to_string())
+        .collect();
+    if !tmpfiles.is_empty() {
+        let mut args = vec!["--create"];
+        args.extend(tmpfiles.iter().map(String::as_str));
+        run("systemd-tmpfiles", &args)?;
+    }
+    if has_profile(units) {
+        refresh_profile()?;
+    }
     systemctl(&["daemon-reload"])
+}
+
+/// Rebuild the tree on PATH from the profiles of all linked services.
+fn refresh_profile() -> Result<()> {
+    let context = || format!("rebuild {PROFILE}");
+    let profile = Path::new(PROFILE);
+    let dir = profile.parent().expect("the profile has a parent");
+    // Services update concurrently, the tree covers all of them.
+    let _lock = crate::lock::acquire(&dir.join("sw.lock"), true, true, "profile")?;
+    // Two slots: build the idle one, then swap the link atomically.
+    let old = fs::read_link(profile).ok();
+    let slot = if old.as_deref() == Some(Path::new(".sw-0")) {
+        ".sw-1"
+    } else {
+        ".sw-0"
+    };
+    let next = dir.join(slot);
+    let _ = fs::remove_dir_all(&next);
+    merge_profiles(&Path::new(RUN_DIR).join(PROFILES), &next).map_err(Error::io(context()))?;
+    let tmp = dir.join(".sw.tmp");
+    let _ = fs::remove_file(&tmp);
+    symlink(slot, &tmp).map_err(Error::io(context()))?;
+    fs::rename(&tmp, profile).map_err(Error::io(context()))?;
+    if let Some(old) = old {
+        let _ = fs::remove_dir_all(dir.join(old));
+    }
+    Ok(())
+}
+
+/// One tree of symlinks over all profiles, so a single PATH entry also
+/// covers services installed later. On a clash the first service by name
+/// wins, like packages in NixOS' system path.
+fn merge_profiles(profiles: &Path, out: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(out)?;
+    let mut names: Vec<_> = fs::read_dir(profiles)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name())
+        // A link that is being replaced right now.
+        .filter(|n| !n.to_string_lossy().starts_with('.'))
+        .collect();
+    names.sort();
+    for name in names {
+        // A broken profile must not block the other services.
+        if let Err(e) = merge_tree(&profiles.join(&name), out) {
+            eprintln!("flakelet: profile of {}: {e}", name.to_string_lossy());
+        }
+    }
+    Ok(())
+}
+
+fn merge_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        // Dangling links are skipped.
+        let Ok(src) = fs::canonicalize(entry.path()) else {
+            continue;
+        };
+        let dst = to.join(entry.file_name());
+        // Directories of the tree are real, files are links.
+        let taken = dst.symlink_metadata().ok().map(|m| m.is_dir());
+        match (src.is_dir(), taken) {
+            (true, None) => {
+                fs::create_dir(&dst)?;
+                merge_tree(&src, &dst)?;
+            }
+            (true, Some(true)) => merge_tree(&src, &dst)?,
+            (false, None) => symlink(&src, &dst)?,
+            _ => eprintln!(
+                "flakelet: {} is already provided, ignoring {}",
+                dst.display(),
+                src.display()
+            ),
+        }
+    }
+    Ok(())
 }
 
 /// Unit names systemd can be asked about: templates replaced by the
@@ -382,7 +568,7 @@ pub fn load(units: &Units) -> Result<()> {
 fn concrete(units: &Units) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for unit in units.keys() {
-        if is_generator(unit) {
+        if !is_unit(unit) {
             continue;
         }
         if is_template(unit) {
@@ -524,25 +710,32 @@ fn show(units: &[String], property: &str) -> Result<Vec<(String, String)>> {
 
 fn link(unit: &str, target: &PathBuf) -> Result<()> {
     let context = || format!("link unit {unit}");
-    let dir = link_dir(unit);
-    fs::create_dir_all(dir).map_err(Error::io(context()))?;
-    let tmp = dir.join(format!(".{unit}.tmp"));
+    let path = link_path(unit);
+    let file = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = path.with_file_name(format!(".{file}.tmp"));
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(Error::io(context()))?;
+    }
     let _ = fs::remove_file(&tmp);
     symlink(target, &tmp).map_err(Error::io(context()))?;
-    fs::rename(&tmp, dir.join(unit)).map_err(Error::io(context()))
+    fs::rename(&tmp, &path).map_err(Error::io(context()))
 }
 
 fn systemctl(args: &[&str]) -> Result<()> {
-    let out = Command::new("systemctl")
+    run("systemctl", args)
+}
+
+fn run(program: &str, args: &[&str]) -> Result<()> {
+    let out = Command::new(program)
         .args(args)
         .output()
         .map_err(|source| Error::Spawn {
-            program: "systemctl".into(),
+            program: program.into(),
             source,
         })?;
     if !out.status.success() {
         return Err(Error::Command {
-            program: "systemctl".into(),
+            program: program.into(),
             args: args.join(" "),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         });
@@ -631,6 +824,106 @@ mod tests {
             Systemd.read_units("flakelet-test", root),
             Err(Error::InvalidUnitName { .. })
         ));
+    }
+
+    #[test]
+    fn artifact_dropins_are_keyed_by_their_path_below_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = fs::canonicalize(tmp.path()).unwrap();
+        let (root, run) = (tmp.join("artifact"), tmp.join("run"));
+        let file = root.join("run/tmpfiles.d/flakelet-test.conf");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "").unwrap();
+        let env = tmp.join("env");
+        fs::create_dir_all(env.join("bin")).unwrap();
+        fs::create_dir_all(root.join("run/flakelet/profiles")).unwrap();
+        symlink(&env, root.join("run/flakelet/profiles/flakelet-test")).unwrap();
+
+        let mut units = Units::new();
+        read_dropins("flakelet-test", &root, &run, &mut units).unwrap();
+        assert_eq!(units["tmpfiles.d/flakelet-test.conf"], file);
+        // The profile is one entry, not its files.
+        assert_eq!(units["flakelet/profiles/flakelet-test"], env);
+        assert_eq!(units.len(), 2);
+        assert!(units.keys().all(|u| !is_unit(u)) && has_profile(&units));
+        assert_eq!(
+            link_path("tmpfiles.d/flakelet-test.conf"),
+            Path::new("/run/tmpfiles.d/flakelet-test.conf")
+        );
+
+        // A service may consist of drop-ins alone, but not of nothing.
+        fs::create_dir(root.join("units")).unwrap();
+        assert_eq!(Systemd.read_units("flakelet-test", &root).unwrap(), units);
+        fs::remove_dir_all(root.join("run")).unwrap();
+        assert!(matches!(
+            Systemd.read_units("flakelet-test", &root),
+            Err(Error::NoUnits(_))
+        ));
+
+        // A file the host put there is never replaced.
+        fs::create_dir_all(run.join("tmpfiles.d")).unwrap();
+        fs::write(run.join("tmpfiles.d/web.conf"), "").unwrap();
+        // Neither is another service's name or an unknown directory accepted.
+        for (bad, conflict) in [
+            ("tmpfiles.d/web.conf", true),
+            ("tmpfiles.d/other.conf", false),
+            ("tmpfiles.d/webx.conf", false),
+            ("sysctl.d/web.conf", false),
+            ("web.conf", false),
+        ] {
+            let root = tmp.join(bad.replace('/', "_"));
+            let file = root.join("run").join(bad);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, "").unwrap();
+            let result = read_dropins("web", &root, &run, &mut Units::new());
+            assert!(
+                match result {
+                    Err(Error::HostUnitConflict { .. }) => conflict,
+                    Err(Error::InvalidDropin { .. }) => !conflict,
+                    _ => false,
+                },
+                "{bad} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn profiles_merge_into_one_tree_and_the_first_service_wins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = fs::canonicalize(tmp.path()).unwrap();
+        let profiles = tmp.join("profiles");
+        let file = |path: &str| {
+            let path = tmp.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "").unwrap();
+            path
+        };
+        let tool = file("a/bin/tool");
+        let lib = file("a/lib");
+        file("b/bin/tool");
+        let other = file("b/bin/other");
+        file("b/lib/x");
+        file("b/share/man/man1/other.1");
+        file("c/share/man/man1/third.1");
+        file("d/bin/hidden");
+        fs::create_dir(&profiles).unwrap();
+        for name in ["a", "b", "c"] {
+            symlink(tmp.join(name), profiles.join(name)).unwrap();
+        }
+        // Neither a broken profile nor a link in mid-replacement gets in the way.
+        symlink("/nonexistent", profiles.join("broken")).unwrap();
+        symlink(tmp.join("d"), profiles.join(".d.tmp")).unwrap();
+
+        let out = tmp.join("out");
+        merge_profiles(&profiles, &out).unwrap();
+        assert_eq!(fs::read_link(out.join("bin/tool")).unwrap(), tool);
+        assert_eq!(fs::read_link(out.join("bin/other")).unwrap(), other);
+        // A file is not replaced by a later service's directory.
+        assert_eq!(fs::read_link(out.join("lib")).unwrap(), lib);
+        // Directories of several services merge.
+        assert!(out.join("share/man/man1/other.1").exists());
+        assert!(out.join("share/man/man1/third.1").exists());
+        assert!(!out.join("bin/hidden").exists());
     }
 
     #[test]

@@ -79,6 +79,14 @@ sops.secrets.flakelet-netrc.owner = "flakelet";
 Access tokens and ssh deploy keys work the same way, see
 [`credentials.*`](../reference/host-options.md).
 
+## What services add to the host
+
+The module puts `/run/flakelet/sw` last in `environment.profiles`. Services
+that return `packages` fill it, including ones deployed later with
+`flakelet deploy`. A service may also link tmpfiles.d and polkit drop-ins
+below `/run` ([reference](../reference/service-module.md#host-extensions)).
+Users, secrets and Nix settings stay in the host configuration.
+
 ## Static users
 
 `DynamicUser=` needs nothing from the host. When a service sets `User=`

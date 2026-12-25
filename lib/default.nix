@@ -122,6 +122,11 @@ let
       targets = t.attrsOf (unitType "target" { });
       paths = t.attrsOf (unitType "path" { pathConfig = configSection; });
       generators = t.attrsOf script;
+      packages = t.listOf t.derivation;
+      dropins = (t.struct "dropins" (lib.mapAttrs (_: _: t.string) dropinFiles)).override {
+        total = false;
+        unknown = false;
+      };
       healthCheck = script;
       dumpScript = script;
       restoreScript = script;
@@ -137,6 +142,13 @@ let
       err = type.inspect v;
     in
     if err == null then v else fail "in module: ${err}";
+
+  # Where each kind of drop-in is linked below /run, one file per entry.
+  # flakelet-core only links into directories it knows.
+  dropinFiles = {
+    tmpfiles = "tmpfiles.d/${name}.conf";
+    polkit = "polkit-1/rules.d/${name}.rules";
+  };
 
   # mkValueStringDefault aborts on attrsets, so derivations (e.g. a package
   # as ExecStart) are stringified explicitly.
@@ -430,12 +442,24 @@ rec {
         // renderGroup ".timer" (def: section "Timer" (def.timerConfig or { })) (a.timers or { })
         // renderGroup ".target" (_: "") (a.targets or { })
         // renderGroup ".path" (def: section "Path" (def.pathConfig or { })) (a.paths or { });
+      # Links below /run: the drop-ins and, for `packages`, the profile.
+      run =
+        lib.mapAttrs' (
+          kind: text:
+          lib.nameValuePair dropinFiles.${kind} (pkgs.writeText (baseNameOf dropinFiles.${kind}) text)
+        ) (a.dropins or { })
+        // lib.optionalAttrs (a.packages or [ ] != [ ]) {
+          "flakelet/profiles/${name}" = pkgs.buildEnv {
+            name = "flakelet-${name}-profile";
+            paths = a.packages;
+          };
+        };
     in
-    if units == { } then
-      fail "no units defined"
+    if units == { } && run == { } then
+      fail "no units, packages or drop-ins defined"
     else
       {
-        inherit units;
+        inherit units run;
         generators = lib.mapAttrs' (
           g: exe:
           if builtins.match "[A-Za-z0-9_-]+" g == null then

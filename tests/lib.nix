@@ -112,6 +112,9 @@ let
     };
     healthCheck = "/bin/probe";
     exports.ports.http.port = 8080;
+    packages = [ hello ];
+    dropins.tmpfiles = "d /var/lib/web-scratch 0750 nobody nogroup -";
+    dropins.polkit = "polkit.addRule(function() {});";
   };
 
   fails = expr: !(builtins.tryEval (builtins.deepSeq expr expr)).success;
@@ -306,6 +309,17 @@ assert
   ];
 assert !(result ? healthCheck);
 assert
+  lib.attrNames result.run == [
+    "flakelet/profiles/web"
+    "polkit-1/rules.d/web.rules"
+    "tmpfiles.d/web.conf"
+  ];
+assert evaluated.run == { };
+assert fails (flakeletLib.render { dropins.sysctl = "vm.swappiness = 1"; });
+assert fails (flakeletLib.render { packages = [ "hello" ]; });
+# Extending the host is enough, a service needs no unit.
+assert (flakeletLib.render { packages = [ hello ]; }).units == { };
+assert
   lib.attrNames templated.units == [
     "web-agent@.service"
     "web-agent@.socket"
@@ -340,6 +354,7 @@ assert fails (
 );
 runCommand "flakelet-lib-test"
   {
+    run = linkFarm "flakelet-lib-test-run" result.run;
     units = linkFarm "flakelet-lib-test-units" result.units;
     templated = linkFarm "flakelet-lib-test-templated" templated.units;
   }
@@ -375,6 +390,9 @@ runCommand "flakelet-lib-test"
   grep -qx 'DynamicUser=true' $d
   grep -qx 'StateDirectory=web web/sub alias:link' $d
   if grep -q 'Install' $d; then exit 1; fi
+  test -x $run/flakelet/profiles/web/bin/hello
+  grep -qx 'd /var/lib/web-scratch 0750 nobody nogroup -' $run/tmpfiles.d/web.conf
+  grep -q addRule $run/polkit-1/rules.d/web.rules
   a=$templated/web-agent@.service
   grep -qx 'X-RestartIfChanged=false' $a
   grep -qx 'ExecStart=/bin/agent %i' $a
